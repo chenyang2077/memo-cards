@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <item
+        android:id="@+id/action_link"
+        android:icon="@drawable/ic_link"
+        android:title="关联文件"
+        app:showAsAction="always" />
+
+    <item
+        android:id="@+id/action_cards"
+        android:icon="@drawable/ic_pages"
+        android:title="记忆卡"
+        app:showAsAction="always" />
+
+</menu>

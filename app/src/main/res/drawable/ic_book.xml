@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 打开的书：白色填充 + 黑色描边 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.2"
+        android:strokeLineJoin="round"
+        android:pathData="M12,6.6C10.5,5.4 8.6,4.8 6.2,4.8C5.1,4.8 4.1,4.9 3.2,5.1L3.2,18.6C4.1,18.4 5.1,18.3 6.2,18.3C8.6,18.3 10.5,18.9 12,20.1Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.2"
+        android:strokeLineJoin="round"
+        android:pathData="M12,6.6C13.5,5.4 15.4,4.8 17.8,4.8C18.9,4.8 19.9,4.9 20.8,5.1L20.8,18.6C19.9,18.4 18.9,18.3 17.8,18.3C15.4,18.3 13.5,18.9 12,20.1Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.2"
+        android:strokeLineCap="round"
+        android:pathData="M12,6.6L12,19.6" />
+</vector>
