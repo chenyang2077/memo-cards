@@ -128,6 +128,9 @@ public final class TrashStore {
         }
         if (!ok) return false;
 
+        // 从回收站恢复等于文件重新出现在外面，镜像里补一份回去
+        MirrorStore.sync(c, dest);
+
         File slot = src.getParentFile();
         if (slot != null) slot.delete();   // 空的存放目录一并清掉
         removeItem(prefs(c), item.stamp);

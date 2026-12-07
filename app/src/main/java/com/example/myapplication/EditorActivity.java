@@ -282,6 +282,9 @@ public class EditorActivity extends AppCompatActivity {
                             file = dest;
                             // 隐藏/显现标记、颜色键跟着搬到新路径
                             MainActivity.migrateItemPrefs(this, before, dest);
+                            // 镜像跟着改名：旧名字那份删掉，新名字这份补进去
+                            MirrorStore.drop(this, before);
+                            MirrorStore.sync(this, dest);
                             originalName = stripExtension(newFull);
                             etFileName.setText(originalName);
                             etFileName.setSelection(originalName.length());
@@ -466,6 +469,8 @@ public class EditorActivity extends AppCompatActivity {
         try (FileOutputStream out = new FileOutputStream(target)) {
             out.write(text.getBytes(StandardCharsets.UTF_8));
             out.flush();
+            // 落盘之后同步一份进镜像：新建、改内容都走这里
+            MirrorStore.sync(this, target);
             return true;
         } catch (IOException e) {
             Toast.makeText(this, "保存失败：" + e.getMessage(), Toast.LENGTH_LONG).show();

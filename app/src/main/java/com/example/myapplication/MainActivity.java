@@ -875,6 +875,7 @@ public class MainActivity extends AppCompatActivity {
                 .setNegativeButton("取消", null)
                 .setPositiveButton("删除", (d, w) -> {
                     if (TrashStore.moveToTrash(this, rootDir, f)) {
+                        mirrorDrop(f);
                         Toast.makeText(this, "已移入回收站", Toast.LENGTH_SHORT).show();
                         if (mode == MODE_CARD) {
                             showCards();
@@ -940,6 +941,9 @@ public class MainActivity extends AppCompatActivity {
                 if (dest.exists()) return;
                 if (f.renameTo(dest)) {
                     migrateColorKeys(f, dest);
+                    // 镜像跟着改名：旧名字那份删掉，新名字这份补进去
+                    MirrorStore.drop(this, f);
+                    MirrorStore.sync(this, dest);
                     RenameHelper.rewriteLinksAsync(this, baseDir, dest,
                             oldBase, RenameHelper.baseName(dest));
                     if (clipFile != null && clipFile.getAbsolutePath().equals(f.getAbsolutePath())) {
@@ -1060,6 +1064,7 @@ public class MainActivity extends AppCompatActivity {
             }
             if (ok) {
                 migrateColorKeys(clipFile, dest);
+                MirrorStore.drop(this, clipFile);   // 剪切走的旧位置从镜像里清掉
                 clipFile = null;
             }
         } else {
@@ -1067,6 +1072,7 @@ public class MainActivity extends AppCompatActivity {
             if (ok) copyColorKeys(clipFile, dest);
         }
         if (ok) markVisible(this, dest);   // 粘贴进来的也直接是显现
+        if (ok) MirrorStore.sync(this, dest);   // 粘贴进来的补进镜像
         Toast.makeText(this, ok ? "已粘贴" : "粘贴失败", Toast.LENGTH_SHORT).show();
         if (mode == MODE_CARD) {
             showCards();
@@ -1199,18 +1205,34 @@ public class MainActivity extends AppCompatActivity {
     // ================= 设置 =================
 
     private void showSettingsDialog() {
-        String[] items = {
+        // 每次打开设置先对照一遍外面临时目录和镜像，不同步就在按钮上标出来
+        final MirrorDiff diff = diffMirror();
+        final boolean dirty = diff.count() > 0;
+        final String[] items = {
                 "粘贴",
                 "颜色设置",
                 "文件夹风格",
                 "文件风格",
                 "回收站",
+                dirty ? "镜像同步  " + diff.count() + " 项数据不同步" : "镜像同步",
                 dragMode ? "退出拖动模式" : "进入拖动模式"
+        };
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
+                R.layout.item_palette, android.R.id.text1, items) {
+            @Override
+            public View getView(int position, View convertView, android.view.ViewGroup parent) {
+                View v = super.getView(position, convertView, parent);
+                TextView tv = v.findViewById(android.R.id.text1);
+                if (tv != null) {
+                    boolean warn = dirty && items[position].startsWith("镜像同步");
+                    tv.setTextColor(warn ? 0xFFE8730C : 0xFF222222);
+                }
+                return v;
+            }
         };
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("设置")
-                .setAdapter(new ArrayAdapter<>(this, R.layout.item_palette,
-                                android.R.id.text1, items),
+                .setAdapter(adapter,
                         (d, which) -> {
                             if (which == 0) {
                                 if (clipFile == null) {
@@ -1227,6 +1249,8 @@ public class MainActivity extends AppCompatActivity {
                                 openStyleTemplates(StyleTemplateActivity.TYPE_FILE);
                             } else if (which == 4) {
                                 startActivity(new Intent(this, TrashActivity.class));
+                            } else if (which == 5) {
+                                showMirrorDialog();
                             } else {
                                 setDragMode(!dragMode);
                             }
@@ -1234,6 +1258,362 @@ public class MainActivity extends AppCompatActivity {
                 .setNegativeButton("取消", null)
                 .create();
         dialog.show();
+    }
+
+// ================= 镜像同步 =================
+
+    /**
+     * 镜像目录：Android/data/<包名>/files/记忆卡。
+     * 别的应用读不到这里，系统清理也不会碰，正好当外面的备份。
+     */
+    private File mirrorRoot() {
+        return MirrorStore.root(this);
+    }
+
+    /** 递归收集相对路径，目录统一以 / 结尾 */
+    private void collectRelative(File root, String prefix, java.util.Set<String> out) {
+        File[] kids = root.listFiles();
+        if (kids == null) return;
+        for (File f : kids) {
+            if (f.getName().startsWith(".")) continue;
+            String rel = prefix + f.getName();
+            boolean dir = f.isDirectory();
+            out.add(dir ? rel + "/" : rel);
+            if (dir) collectRelative(f, rel + "/", out);
+        }
+    }
+
+    /** 一次对照的结果 */
+    private static class MirrorDiff {
+        /** 外面有、镜像没有 */
+        final java.util.List<String> missing = new java.util.ArrayList<>();
+        /** 镜像有、外面没有 */
+        final java.util.List<String> orphan = new java.util.ArrayList<>();
+        /** 两边都在、内容不一样 */
+        final java.util.List<String> changed = new java.util.ArrayList<>();
+
+        int count() {
+            return missing.size() + orphan.size() + changed.size();
+        }
+    }
+
+    private MirrorDiff diffMirror() {
+        MirrorDiff diff = new MirrorDiff();
+        if (baseDir == null) return diff;
+        java.util.Set<String> outside = new java.util.LinkedHashSet<>();
+        java.util.Set<String> inside = new java.util.LinkedHashSet<>();
+        collectRelative(baseDir, "", outside);
+        collectRelative(mirrorRoot(), "", inside);
+        for (String p : outside) {
+            if (!inside.contains(p)) {
+                diff.missing.add(p);
+            }
+        }
+        for (String p : inside) {
+            if (!outside.contains(p)) diff.orphan.add(p);
+        }
+        // 两边都有的文件再比一次内容，目录跳过
+        for (String p : outside) {
+            if (p.endsWith("/") || !inside.contains(p)) continue;
+            if (contentDiffers(new File(baseDir, p), new File(mirrorRoot(), p))) {
+                diff.changed.add(p);
+            }
+        }
+        return diff;
+    }
+
+    /** 先比大小，大小一样再逐字节比；超过 8MB 的不逐字节比，避免打开设置卡住 */
+    private boolean contentDiffers(File a, File b) {
+        if (a == null || b == null || !a.isFile() || !b.isFile()) return false;
+        long la = a.length();
+        long lb = b.length();
+        if (la != lb) return true;
+        if (la > 8L * 1024 * 1024) return false;
+        java.io.InputStream ia = null;
+        java.io.InputStream ib = null;
+        try {
+            ia = new java.io.BufferedInputStream(new java.io.FileInputStream(a));
+            ib = new java.io.BufferedInputStream(new java.io.FileInputStream(b));
+            byte[] ba = new byte[8192];
+            byte[] bb = new byte[8192];
+            while (true) {
+                int na = ia.read(ba);
+                int nb = ib.read(bb);
+                if (na != nb) return true;
+                if (na <= 0) return false;
+                for (int i = 0; i < na; i++) {
+                    if (ba[i] != bb[i]) return true;
+                }
+            }
+        } catch (Exception e) {
+            return false;
+        } finally {
+            try {
+                if (ia != null) ia.close();
+            } catch (IOException ignored) {
+            }
+            try {
+                if (ib != null) ib.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    /** 父目录已经在列表里的子项不再重复列出 */
+    private java.util.List<String> topMost(java.util.List<String> paths) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (String p : paths) {
+            String body = p.endsWith("/") ? p.substring(0, p.length() - 1) : p;
+            String[] segs = body.split("/");
+            String acc = "";
+            boolean covered = false;
+            for (int i = 0; i < segs.length - 1; i++) {
+                acc = acc + segs[i] + "/";
+                if (seen.contains(acc)) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) out.add(p);
+            seen.add(p);
+        }
+        return out;
+    }
+
+    private boolean copyTree(File src, File dst) {
+        if (src == null || !src.exists()) return false;
+        if (src.isDirectory()) {
+            if (!dst.exists() && !dst.mkdirs()) return false;
+            File[] kids = src.listFiles();
+            boolean ok = true;
+            if (kids != null) {
+                for (File k : kids) {
+                    if (!copyTree(k, new File(dst, k.getName()))) ok = false;
+                }
+            }
+            return ok;
+        }
+        java.io.InputStream in = null;
+        java.io.OutputStream out = null;
+        try {
+            File parent = dst.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            in = new java.io.FileInputStream(src);
+            out = new java.io.FileOutputStream(dst);
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            try {
+                if (in != null) in.close();
+            } catch (IOException ignored) {
+            }
+            try {
+                if (out != null) out.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private void deleteTree(File f) {
+        MirrorStore.deleteTree(f);
+    }
+
+    /** 模块被删进回收站时，镜像里对应的一份跟着清掉，别越用越大 */
+    private void mirrorDrop(File f) {
+        MirrorStore.drop(this, f);
+    }
+
+    private void doMirrorBackup(java.util.List<String> rels, java.util.List<String> changed) {
+        if (rels.isEmpty() && changed.isEmpty()) {
+            Toast.makeText(this, "没有需要备份的", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        handleContentConflicts(changed, () -> doMirrorMissing(rels));
+    }
+
+    /**
+     * 内容不同不弹确认，直接按「两份都保留」处理：两个按钮都先走这里，
+     * 同一个文件两种内容一律留双份，不覆盖、不丢版本。
+     */
+    private void handleContentConflicts(java.util.List<String> changed, Runnable next) {
+        if (changed != null && !changed.isEmpty()) {
+            resolveContentConflicts(changed);
+        }
+        next.run();
+    }
+
+    /** 把镜像里的旧版本另存到外面（序列号避重名），删掉镜像原文件，再把两份都备份进镜像 */
+    private void resolveContentConflicts(java.util.List<String> changed) {
+        File mroot = mirrorRoot();
+        if (!mroot.exists() && !mroot.mkdirs()) {
+            Toast.makeText(this, "镜像目录建不出来", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String mark = new java.text.SimpleDateFormat("MMdd HHmm", java.util.Locale.US)
+                .format(new java.util.Date());
+        int kept = 0;
+        int failed = 0;
+        for (String rel : changed) {
+            File out = new File(baseDir, rel);
+            File mir = new File(mroot, rel);
+            if (!out.isFile() || !mir.isFile()) continue;
+
+            File keep = serialTarget(out, mark);
+            if (keep == null || !MirrorStore.copy(mir, keep)) {
+                failed++;
+                continue;
+            }
+            // 镜像里原来那份带原名的旧版本删掉，避免两边一直对不上
+            MirrorStore.drop(this, out);
+            MirrorStore.sync(this, out);    // 外面这份（改过的）进镜像
+            MirrorStore.sync(this, keep);   // 另存出来的旧版本也进镜像
+            kept++;
+        }
+        String msg = "旧版本另存 " + kept + " 份";
+        if (failed > 0) msg += "，" + failed + " 份没存成";
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+        if (mode == MODE_CARD) {
+            showCards();
+        } else if (mode == MODE_SEARCH) {
+            runSearch(lastQuery, lastSearchWithContent);
+        } else {
+            refreshCurrent();
+        }
+    }
+
+    /** 原文件旁边找一个不重名的位置：名称(镜像版 时间)，重了就加 2、3… */
+    private File serialTarget(File out, String mark) {
+        String name = out.getName();
+        String baseName = name;
+        String ext = "";
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) {
+            baseName = name.substring(0, dot);
+            ext = name.substring(dot);
+        }
+        String stem = baseName + "(镜像版 " + mark + ")";
+        File parent = out.getParentFile();
+        File t = new File(parent, stem + ext);
+        int n = 2;
+        while (t.exists() && n < 1000) {
+            t = new File(parent, stem + n + ext);
+            n++;
+        }
+        return t.exists() ? null : t;
+    }
+
+    /** 把外面多出来的项补进镜像，只增不删 */
+    private void doMirrorMissing(java.util.List<String> rels) {
+        if (rels.isEmpty()) {
+            Toast.makeText(this, "没有需要备份的", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        File mroot = mirrorRoot();
+        if (!mroot.exists() && !mroot.mkdirs()) {
+            Toast.makeText(this, "镜像目录建不出来", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        int ok = 0;
+        for (String rel : rels) {
+            String body = rel.endsWith("/") ? rel.substring(0, rel.length() - 1) : rel;
+            File src = new File(baseDir, body);
+            if (src.exists() && copyTree(src, new File(mroot, body))) ok++;
+        }
+        Toast.makeText(this, "已备份 " + ok + " 项", Toast.LENGTH_SHORT).show();
+    }
+
+    private void doMirrorRestore(java.util.List<String> rels, java.util.List<String> changed) {
+        if (rels.isEmpty() && changed.isEmpty()) {
+            Toast.makeText(this, "没有需要恢复的", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        handleContentConflicts(changed, () -> doMirrorRestoreOnly(rels));
+    }
+
+    /** 把镜像里有、外面没有的项补回外面；只写不删 */
+    private void doMirrorRestoreOnly(java.util.List<String> rels) {
+        if (rels.isEmpty()) return;
+        int ok = 0;
+        File mroot = mirrorRoot();
+        for (String rel : rels) {
+            String body = rel.endsWith("/") ? rel.substring(0, rel.length() - 1) : rel;
+            File src = new File(mroot, body);
+            if (src.exists() && copyTree(src, new File(baseDir, body))) ok++;
+        }
+        Toast.makeText(this, "已恢复 " + ok + " 项", Toast.LENGTH_SHORT).show();
+        if (mode == MODE_CARD) {
+            showCards();
+        } else if (mode == MODE_SEARCH) {
+            runSearch(lastQuery, lastSearchWithContent);
+        } else {
+            refreshCurrent();
+        }
+    }
+
+    private void showMirrorDialog() {
+        if (baseDir == null) {
+            Toast.makeText(this, "记忆卡还没准备好", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        MirrorDiff diff = diffMirror();
+        java.util.List<String> missTop = topMost(diff.missing);
+        java.util.List<String> orphTop = topMost(diff.orphan);
+        java.util.List<String> chgTop = topMost(diff.changed);
+
+        StringBuilder sb = new StringBuilder();
+        if (diff.count() == 0) {
+            sb.append("外面和镜像完全一致。\n");
+        } else {
+            sb.append("外面有、镜像没有：").append(missTop.size()).append(" 项\n");
+            if (missTop.isEmpty()) sb.append("  无\n");
+            for (int i = 0; i < missTop.size() && i < 60; i++) {
+                sb.append("  ").append(missTop.get(i)).append("\n");
+            }
+            if (missTop.size() > 60) sb.append("  ...\n");
+
+            sb.append("\n镜像有、外面没有：").append(orphTop.size()).append(" 项\n");
+            if (orphTop.isEmpty()) sb.append("  无\n");
+            for (int i = 0; i < orphTop.size() && i < 60; i++) {
+                sb.append("  ").append(orphTop.get(i)).append("\n");
+            }
+            if (orphTop.size() > 60) sb.append("  ...\n");
+
+            sb.append("\n内容不同：").append(chgTop.size()).append(" 项\n");
+            if (chgTop.isEmpty()) sb.append("  无\n");
+            for (int i = 0; i < chgTop.size() && i < 60; i++) {
+                sb.append("  ").append(chgTop.get(i)).append("\n");
+            }
+            if (chgTop.size() > 60) sb.append("  ...\n");
+        }
+        sb.append("\n镜像位置：\n").append(mirrorRoot().getAbsolutePath());
+        sb.append("\n两个按钮都只增不删：备份只往镜像里补，不删镜像里的东西；")
+                .append("恢复只往外面补，不删外面的东西。");
+        sb.append("\n内容不同不会覆盖：点下面任一按钮会自动把镜像里的旧版本另存到原文件旁边")
+                .append("（名字带序列号，重名就接着加），删掉镜像里原来那份，再把两份一起备份。")
+                .append("不用确认，直接执行；对照完你自己删掉不要的那份。");
+
+        TextView tv = new TextView(this);
+        tv.setText(sb.toString());
+        tv.setTextSize(13f);
+        tv.setTextIsSelectable(true);
+        int pad = dp(18);
+        tv.setPadding(pad, dp(10), pad, 0);
+        android.widget.ScrollView sv = new android.widget.ScrollView(this);
+        sv.addView(tv);
+
+        new AlertDialog.Builder(this)
+                .setTitle("镜像同步")
+                .setView(sv)
+                .setPositiveButton("备份到镜像", (d, w) -> doMirrorBackup(missTop, chgTop))
+                .setNeutralButton("从镜像恢复", (d, w) -> doMirrorRestore(orphTop, chgTop))
+                .setNegativeButton("关闭", null)
+                .show();
     }
 
     private void openStyleTemplates(String type) {
@@ -1957,12 +2337,20 @@ public class MainActivity extends AppCompatActivity {
         // 整个 记忆卡 里主体名不能重复，重了就自动加 (2)(3)
         String full = RenameHelper.uniqueName(scopeRoot(currentDir), name, "", null);
         File f = new File(currentDir, full);
-        if (!f.mkdirs()) {
-            Toast.makeText(this, "创建失败", Toast.LENGTH_SHORT).show();
+        boolean made = f.mkdirs();
+        // 建完立刻回读一次磁盘，别只信返回值：失败要说清楚建的是哪条路径
+        if (!made && !f.isDirectory()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("创建失败")
+                    .setMessage("没有建成：\n" + f.getAbsolutePath()
+                            + "\n\n常见原因：名称里带 / \\ : * ? \" < > |，或者存储权限被系统收回了。")
+                    .setPositiveButton("知道了", null)
+                    .show();
             return false;
         }
         rememberBirthColors(f);
         markVisible(this, f);   // 新建的文件夹同样是显现
+        MirrorStore.sync(this, f);   // 新建的文件夹立刻进镜像
         showFiles = false;
         dialog.dismiss();
         refreshCurrent();
