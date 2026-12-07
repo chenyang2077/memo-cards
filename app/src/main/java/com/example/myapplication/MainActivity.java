@@ -107,6 +107,8 @@ public class MainActivity extends AppCompatActivity {
     /** 模块所在的格子锚点，存成 "列,行"；没有记录就跟排下来的顺序走 */
     static final String POS_PREFIX = "pos:";
     private static final String BORN_BACKFILL_KEY = "born_backfill_done";
+    /** 数据根从公共存储换到私有目录后的迁移只做一次 */
+    private static final String MIRROR_SWAP_KEY = "mirror_swap_done";
 
     private static final String EMPTY_TEXT = "这里还没有内容\n点右下角新建";
 
@@ -365,7 +367,8 @@ public class MainActivity extends AppCompatActivity {
         if (!rootDir.exists()) {
             rootDir.mkdirs();
         }
-        baseDir = new File(rootDir, BASE_NAME);
+        // 数据放私有目录，外面删不到；镜像在 中转站/记忆卡，看得见
+        baseDir = MirrorStore.base(this);
         if (!baseDir.exists()) {
             baseDir.mkdirs();
         }
@@ -375,6 +378,7 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         initialized = true;
+        migrateMirrorSwap();   // 第一次换位置：把原来 中转站/记忆卡 里的东西补进私有目录
         migrateBornColors();
         emptyView.setText(EMPTY_TEXT);
         emptyView.setOnClickListener(null);
@@ -678,7 +682,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean isInsideRoot(File f) {
-        if (rootDir == null || f == null) return false;
+        if (f == null) return false;
+        // 数据在私有目录、回收站在 中转站，两处都要算在范围内
+        if (isInsideBase(f)) return true;
+        if (rootDir == null) return false;
         String root = rootDir.getAbsolutePath();
         String path = f.getAbsolutePath();
         return path.equals(root) || path.startsWith(root + File.separator);
@@ -1427,6 +1434,26 @@ public class MainActivity extends AppCompatActivity {
     /** 模块被删进回收站时，镜像里对应的一份跟着清掉，别越用越大 */
     private void mirrorDrop(File f) {
         MirrorStore.drop(this, f);
+    }
+
+    /**
+     * 数据根从 中转站/记忆卡 换成私有目录后的第一次启动：
+     * 把旧目录里有的、新目录里还没有的补过来。只复制不删除，
+     * 已有的不动；内容不一致的留给「镜像同步」标出来，由你决定留哪份。
+     */
+    private void migrateMirrorSwap() {
+        if (prefs.getBoolean(MIRROR_SWAP_KEY, false)) return;
+        File legacy = MirrorStore.legacyMirror(this);
+        File[] kids = legacy.listFiles();
+        if (kids != null) {
+            for (File k : kids) {
+                if (k.getName().startsWith(".")) continue;
+                File dest = new File(baseDir, k.getName());
+                if (dest.exists()) continue;
+                copyTree(k, dest);
+            }
+        }
+        prefs.edit().putBoolean(MIRROR_SWAP_KEY, true).apply();
     }
 
     private void doMirrorBackup(java.util.List<String> rels, java.util.List<String> changed) {

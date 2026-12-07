@@ -138,8 +138,8 @@ public class LinkPickerActivity extends AppCompatActivity {
         adapter.setFontProvider(f -> MainActivity.nameFontOf(prefs, f));
         applyBackgroundColor();
 
-        // 关联的目标只能在 中转站/记忆卡 以内
-        rootDir = new File(new File(Environment.getExternalStorageDirectory(), ROOT_NAME), BASE_NAME);
+        // 关联的目标只能在 记忆卡 以内
+        rootDir = MirrorStore.base(this);
         if (!rootDir.exists()) rootDir.mkdirs();
 
         String startPath = getIntent().getStringExtra(EXTRA_START_DIR);

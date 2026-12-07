@@ -514,7 +514,7 @@ public class EditorActivity extends AppCompatActivity {
 
     /** 记忆卡 根目录：所有关联路径都从这里算，不再往外跑 */
     private File baseDir() {
-        return new File(new File(android.os.Environment.getExternalStorageDirectory(), "中转站"), "记忆卡");
+        return MirrorStore.base(this);
     }
 
     private boolean isInside(File f, File dir) {

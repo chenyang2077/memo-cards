@@ -11,8 +11,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 
 /**
- * 镜像备份：把外面的 中转站/记忆卡 同步到应用私有外部目录 Android/data/<包名>/files/记忆卡。
- * 那个位置其他应用读不到，系统清理也不碰，外面被清掉时还能从这里恢复。
+ * 数据与镜像的关系：
+ * 数据放在应用私有外部目录 Android/data/<包名>/files/记忆卡，别的应用读不到、清理工具也不动；
+ * 镜像放在公共存储的 中转站/记忆卡，用文件管理器看得见、能自己拷走。
  * 新建、改内容、改名、删除都走这里，保证两边动作一致。
  */
 final class MirrorStore {
@@ -23,16 +24,21 @@ final class MirrorStore {
     private MirrorStore() {
     }
 
-    /** 外面正在用的目录 */
+    /** 正在操作的数据目录（私有，外面删不到） */
     static File base(Context ctx) {
-        return new File(new File(Environment.getExternalStorageDirectory(), ROOT_NAME), BASE_NAME);
-    }
-
-    /** 镜像目录 */
-    static File root(Context ctx) {
         File ext = ctx.getExternalFilesDir(null);
         if (ext == null) ext = new File(ctx.getFilesDir(), "ext");
         return new File(ext, BASE_NAME);
+    }
+
+    /** 镜像目录（公共存储里，看得见） */
+    static File root(Context ctx) {
+        return new File(new File(Environment.getExternalStorageDirectory(), ROOT_NAME), BASE_NAME);
+    }
+
+    /** 旧版镜像位置（就是现在的中转站/记忆卡），保留给迁移判断用 */
+    static File legacyMirror(Context ctx) {
+        return new File(new File(Environment.getExternalStorageDirectory(), ROOT_NAME), BASE_NAME);
     }
 
     /** 相对 记忆卡 的路径；不在 记忆卡 以内返回 null */
