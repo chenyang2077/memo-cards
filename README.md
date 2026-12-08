@@ -150,14 +150,13 @@
 
 ## 下载与开源
 
+想直接用，去 **[Releases](https://github.com/chenyang2077/memo-cards/releases/latest)** 下载最新的 `memo-cards-*.apk`，拷进手机安装即可，不需要构建环境。Android 7.0（API 24）及以上，首次运行要给「所有文件访问权限」。
+
 代码已以 MIT 协议开源：**https://github.com/chenyang2077/memo-cards**
 
-- 想直接看代码：仓库首页就是完整源码
+- 想直接看代码：仓库首页就是完整源码，`git clone` 或 Download ZIP 都行
 - 想自己编译：`./gradlew assembleDebug`，需要 JDK 17 与 Android SDK
 - 想提问题或改代码：欢迎开 issue 或 PR
-- 运行环境：Android 7.0（API 24）及以上
-
-不登录也能浏览和下载，用 `git clone` 或页面上的 Download ZIP 都行。
 
 ## 许可
 
