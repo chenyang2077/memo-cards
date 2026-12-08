@@ -150,8 +150,12 @@ public class MainActivity extends AppCompatActivity {
     };
 
     private File rootDir;       // 中转站，访问边界
-    private File baseDir;       // 中转站/日记本，启动时的默认目录
+    private File baseDir;       // 记忆卡（私有目录），启动时的默认目录
     private File currentDir;
+    /** 正在浏览镜像目录：返回键先退回 中转站，再退就回原本的根目录 */
+    private boolean mirrorMode = false;
+    /** 进镜像前是否在展开状态，退出时还原 */
+    private boolean showFilesBeforeMirror = false;
 
     private final List<File> items = new ArrayList<>();
     /** 与 items 一一对应：每个模块占的格子（left/right 是列，top/bottom 是行） */
@@ -379,6 +383,7 @@ public class MainActivity extends AppCompatActivity {
         }
         initialized = true;
         migrateMirrorSwap();   // 第一次换位置：把原来 中转站/记忆卡 里的东西补进私有目录
+        MirrorStore.migrateRename();   // 镜像文件夹改名成 记忆卡镜像
         migrateBornColors();
         emptyView.setText(EMPTY_TEXT);
         emptyView.setOnClickListener(null);
@@ -659,26 +664,11 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** 标题只显示记忆卡以内的后续路径，不再带「中转站 / 记忆卡」前缀 */
+    /** 标题只显示当前文件夹自己的名字，不带上级路径 */
     private String relativeTitle(File dir) {
         if (dir == null) return "";
-        String path = dir.getAbsolutePath();
-        if (baseDir != null) {
-            String base = baseDir.getAbsolutePath();
-            if (path.equals(base)) return "";
-            if (path.startsWith(base + File.separator)) {
-                return path.substring(base.length() + 1).replace(File.separator, " / ");
-            }
-        }
-        // 记忆卡以外的位置（中转站里别处）只显示相对中转站的路径
-        if (rootDir != null) {
-            String root = rootDir.getAbsolutePath();
-            if (path.equals(root)) return "";
-            if (path.startsWith(root + File.separator)) {
-                return path.substring(root.length() + 1).replace(File.separator, " / ");
-            }
-        }
-        return dir.getName();
+        String name = dir.getName();
+        return name == null || name.isEmpty() ? "" : name;
     }
 
     private boolean isInsideRoot(File f) {
@@ -1222,6 +1212,7 @@ public class MainActivity extends AppCompatActivity {
                 "文件风格",
                 "回收站",
                 dirty ? "镜像同步  " + diff.count() + " 项数据不同步" : "镜像同步",
+                "镜像目录",
                 dragMode ? "退出拖动模式" : "进入拖动模式"
         };
         ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
@@ -1258,6 +1249,8 @@ public class MainActivity extends AppCompatActivity {
                                 startActivity(new Intent(this, TrashActivity.class));
                             } else if (which == 5) {
                                 showMirrorDialog();
+                            } else if (which == 6) {
+                                openMirrorBrowse();
                             } else {
                                 setDragMode(!dragMode);
                             }
@@ -2003,11 +1996,44 @@ public class MainActivity extends AppCompatActivity {
             exitSearch();
             return true;
         }
+        // 镜像里：逐级往上，到 中转站 再退回正式根目录
+        if (mirrorMode) {
+            if (currentDir != null && rootDir != null && !currentDir.equals(rootDir)) {
+                goUp();
+                return true;
+            }
+            exitMirror();
+            return true;
+        }
         if (currentDir != null && rootDir != null && !currentDir.equals(rootDir)) {
             goUp();
             return true;
         }
         return false;
+    }
+
+    /** 从设置进镜像目录：和平时一样浏览，只是上界是 中转站 */
+    private void openMirrorBrowse() {
+        if (baseDir == null) {
+            Toast.makeText(this, "记忆卡还没准备好", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        File mirror = MirrorStore.root(this);
+        if (!mirror.exists()) {
+            Toast.makeText(this, "镜像目录还是空的，先在「镜像同步」里备份一次", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        showFilesBeforeMirror = showFiles;
+        showFiles = true;      // 镜像里直接把文件也铺出来，方便核对
+        mirrorMode = true;
+        loadDir(mirror);
+    }
+
+    /** 退出镜像浏览，回到正式根目录 */
+    private void exitMirror() {
+        mirrorMode = false;
+        showFiles = showFilesBeforeMirror;
+        loadDir(baseDir);
     }
 
     // ================= 拖动排序 =================

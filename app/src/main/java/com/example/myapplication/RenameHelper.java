@@ -26,14 +26,15 @@ import java.util.regex.Pattern;
  * 1) 整个 记忆卡 里 文件名/文件夹名 的主体部分不能重名，重复就自动加 (2)(3) 直到不重；
  * 2) 改名之后后台一个个文件扫，把旧名字的关联改成新名字，全部改完再提示；
  * 3) 全过程写进 中转站/.同步日志.txt，追加不覆盖，方便查为什么没改到。
+ * 4) 只改两种结构里的名字：[文字](路径) 与 [[名称]]，括号外面一个字符都不动。
  */
 public final class RenameHelper {
 
     /** [文字](路径)：路径里允许出现一层括号，避免 名字(2).md 被截断 */
     private static final Pattern MD_LINK =
             Pattern.compile("\\[([^\\[\\]]*)\\]\\(((?:[^()\\n]|\\([^()\\n]*\\))+)\\)");
-    /** 单层 [名称]，[[名称]] 的内层也会命中 */
-    private static final Pattern BRACKET = Pattern.compile("\\[([^\\[\\]\\n]+)\\]");
+    /** 只认 [[名称]]：两个连续中括号，中间的字符不含括号和换行 */
+    private static final Pattern DOUBLE_BRACKET = Pattern.compile("\\[\\[([^\\[\\]\\n]+)\\]\\]");
 
     /** 递归深度上限 */
     public static final int MAX_DEPTH = 2000;
@@ -259,6 +260,19 @@ public final class RenameHelper {
                 } else {
                     trace.append("  → 无需改动\n");
                 }
+
+                // 镜像里同一个文件也照同样规则改一遍，否则两边内容会不一致
+                File mir = mirrorOf(baseDir, f);
+                if (mir != null && mir.isFile()) {
+                    String mt = read(mir);
+                    if (mt != null && !mt.isEmpty()) {
+                        Result mr = replaceLinksDetailed(mt, oldBase, newBase, oldNorm);
+                        if (!mr.text.equals(mt)) {
+                            trace.append("  镜像 ").append(mir.getAbsolutePath())
+                                    .append(" → ").append(write(mir, mr.text) ? "已同步" : "写入失败").append('\n');
+                        }
+                    }
+                }
             } catch (Throwable t) {
                 trace.append("处理异常: ").append(f.getName()).append(' ').append(t).append('\n');
                 CrashGuard.log(t, "改关联 " + f.getName());
@@ -275,6 +289,19 @@ public final class RenameHelper {
                 .append(" 个，改写 ").append(stat[1]).append(" 个\n");
         appendLog(baseDir, oldBase, newBase, stat, trace);
         return stat;
+    }
+
+    /** 同一相对路径在镜像里的那份；不在 记忆卡 以内返回 null */
+    private static File mirrorOf(File baseDir, File f) {
+        if (baseDir == null || f == null) return null;
+        try {
+            String base = baseDir.getCanonicalPath();
+            String path = f.getCanonicalPath();
+            if (!path.startsWith(base + File.separator)) return null;
+            return new File(MirrorStore.root(), path.substring(base.length() + 1));
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     /** 详细的替换结果 */
@@ -342,8 +369,8 @@ public final class RenameHelper {
         sb.append(text, cursor, text.length());
         String step1 = sb.toString();
 
-        // 2. [[名称]]
-        Matcher b = BRACKET.matcher(step1);
+        // 2. [[名称]]：只认双中括号，括号里的字必须和旧名完全一致才换
+        Matcher b = DOUBLE_BRACKET.matcher(step1);
         StringBuilder sb2 = new StringBuilder(step1.length() + 16);
         int cursor2 = 0;
         while (b.find()) {
@@ -357,17 +384,13 @@ public final class RenameHelper {
                 res.nearMissText = "双括号内包含旧名但没完全相等：「" + name + "」";
             }
             sb2.append(step1, cursor2, b.start());
-            sb2.append('[').append(replaced).append(']');
+            sb2.append("[[").append(replaced).append("]]");
             cursor2 = b.end();
         }
         sb2.append(step1, cursor2, step1.length());
         String step2 = sb2.toString();
 
-        // 3. 兜底：上面都没改，正文里还有旧名 → 整段替换
-        if (step2.equals(text) && res.containsOld) {
-            step2 = replaceIgnoreCase(text, oldBase, newBase);
-            res.nearMissText = res.nearMissText.isEmpty() ? "命中兜底整段替换" : res.nearMissText;
-        }
+        // 3. 括号外面一律不动：正文里同样的字、标题、代码块里的内容都不改
         res.text = step2;
         return res;
     }
@@ -452,11 +475,6 @@ public final class RenameHelper {
 
     private static boolean containsIgnoreCase(String text, String key) {
         return text.toLowerCase(Locale.getDefault()).contains(key.toLowerCase(Locale.getDefault()));
-    }
-
-    private static String replaceIgnoreCase(String text, String oldBase, String newBase) {
-        Pattern p = Pattern.compile(Pattern.quote(oldBase), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
-        return p.matcher(text).replaceAll(Matcher.quoteReplacement(newBase));
     }
 
     /** 追加写日志，不覆盖历史；超过上限就轮换 */

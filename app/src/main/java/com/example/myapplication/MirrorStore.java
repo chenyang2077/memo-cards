@@ -20,6 +20,8 @@ final class MirrorStore {
 
     static final String ROOT_NAME = "中转站";
     static final String BASE_NAME = "记忆卡";
+    /** 镜像文件夹名，和 记忆卡 并列 */
+    static final String MIRROR_NAME = "记忆卡镜像";
 
     private MirrorStore() {
     }
@@ -33,7 +35,28 @@ final class MirrorStore {
 
     /** 镜像目录（公共存储里，看得见） */
     static File root(Context ctx) {
-        return new File(new File(Environment.getExternalStorageDirectory(), ROOT_NAME), BASE_NAME);
+        return root();
+    }
+
+    /** 不依赖 Context 的版本，改名同步那边直接算路径用 */
+    static File root() {
+        return new File(new File(Environment.getExternalStorageDirectory(), ROOT_NAME), MIRROR_NAME);
+    }
+
+    /** 把旧的 中转站/记忆卡 改名成 中转站/记忆卡镜像；两个都在就不动 */
+    static void migrateRename() {
+        File oldRoot = legacyMirror(null);
+        File newRoot = root();
+        if (!oldRoot.exists() || newRoot.exists()) return;
+        if (!oldRoot.renameTo(newRoot)) {
+            File[] kids = oldRoot.listFiles();
+            if (kids == null) return;
+            boolean all = true;
+            for (File k : kids) {
+                if (!copy(k, new File(newRoot, k.getName()))) all = false;
+            }
+            if (all) deleteTree(oldRoot);
+        }
     }
 
     /** 旧版镜像位置（就是现在的中转站/记忆卡），保留给迁移判断用 */
