@@ -40,10 +40,11 @@ public class TrashActivity extends AppCompatActivity {
 
     private final List<File> items = new ArrayList<>();
     private final List<TrashStore.Item> records = new ArrayList<>();
+    /** 回收站里的存放路径 → 原始路径，颜色记录按原始路径取，删掉时什么样就什么样 */
+    private final java.util.Map<String, String> originOfStored = new java.util.HashMap<>();
     private FileAdapter adapter;
     private RecyclerView recyclerView;
     private TextView emptyView;
-    private File rootDir;
     private SharedPreferences prefs;
 
     @Override
@@ -68,13 +69,13 @@ public class TrashActivity extends AppCompatActivity {
         recyclerView = findViewById(R.id.rv_trash);
         emptyView = findViewById(R.id.tv_trash_empty);
         prefs = getSharedPreferences(MainActivity.PREFS_NAME, MODE_PRIVATE);
-        rootDir = new File(Environment.getExternalStorageDirectory(), ROOT_NAME);
+        TrashStore.migrateIfNeeded(this);
 
         adapter = new FileAdapter(items, f -> Toast.makeText(this,
                 "回收站里的内容不可打开，长按可恢复", Toast.LENGTH_SHORT).show(),
                 this::onItemLongClick,
-                f -> prefs.getInt(MainActivity.COLOR_PREFIX + keyOf(f), 0),
-                f -> prefs.getInt(MainActivity.TEXT_COLOR_PREFIX + keyOf(f), 0),
+                f -> prefs.getInt(MainActivity.COLOR_PREFIX + originKeyOf(f), 0),
+                f -> prefs.getInt(MainActivity.TEXT_COLOR_PREFIX + originKeyOf(f), 0),
                 new FileAdapter.DefaultsProvider() {
                     @Override
                     public int folderBg() {
@@ -98,12 +99,12 @@ public class TrashActivity extends AppCompatActivity {
 
                     @Override
                     public int bornBg(File file) {
-                        return prefs.getInt(MainActivity.BORN_BG_PREFIX + keyOf(file), 0);
+                        return prefs.getInt(MainActivity.BORN_BG_PREFIX + originKeyOf(file), 0);
                     }
 
                     @Override
                     public int bornFg(File file) {
-                        return prefs.getInt(MainActivity.BORN_FG_PREFIX + keyOf(file), 0);
+                        return prefs.getInt(MainActivity.BORN_FG_PREFIX + originKeyOf(file), 0);
                     }
                 });
         recyclerView.setLayoutManager(new GridLayoutManager(this, COLUMNS));
@@ -133,11 +134,15 @@ public class TrashActivity extends AppCompatActivity {
     private void loadTrash() {
         records.clear();
         records.addAll(TrashStore.list(this));
+        originOfStored.clear();
 
         items.clear();
         for (TrashStore.Item item : records) {
-            File stored = item.storedFile(rootDir);
-            if (stored.exists()) items.add(stored);
+            File stored = item.storedFile(this);
+            if (stored.exists()) {
+                items.add(stored);
+                originOfStored.put(stored.getAbsolutePath(), item.origin);
+            }
         }
         adapter.notifyDataSetChanged();
         applyGridHeight(items.size());
@@ -150,7 +155,7 @@ public class TrashActivity extends AppCompatActivity {
 
     private TrashStore.Item recordOf(File stored) {
         for (TrashStore.Item item : records) {
-            if (item.storedFile(rootDir).getAbsolutePath().equals(stored.getAbsolutePath())) return item;
+            if (item.storedFile(this).getAbsolutePath().equals(stored.getAbsolutePath())) return item;
         }
         return null;
     }
@@ -161,7 +166,7 @@ public class TrashActivity extends AppCompatActivity {
         new AlertDialog.Builder(this)
                 .setTitle(FileAdapter.displayName(stored))
                 .setItems(new String[]{"恢复"}, (d, which) -> {
-                    if (TrashStore.restore(this, rootDir, item)) {
+                    if (TrashStore.restore(this, item)) {
                         Toast.makeText(this, "已恢复到原位置", Toast.LENGTH_SHORT).show();
                         loadTrash();
                     } else {
@@ -201,7 +206,7 @@ public class TrashActivity extends AppCompatActivity {
                 .setMessage("将彻底删除回收站里的 " + items.size() + " 项内容，不可恢复。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("清空", (d, w) -> {
-                    TrashStore.clear(this, rootDir);
+                    TrashStore.clear(this);
                     Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show();
                     loadTrash();
                 })
@@ -252,5 +257,13 @@ public class TrashActivity extends AppCompatActivity {
         } catch (java.io.IOException e) {
             return f.getAbsolutePath();
         }
+    }
+
+    /** 存放路径对应的原始路径键：颜色模板都挂在原路径上 */
+    private String originKeyOf(File stored) {
+        if (stored == null) return "";
+        String origin = originOfStored.get(stored.getAbsolutePath());
+        if (origin == null || origin.isEmpty()) return keyOf(stored);
+        return keyOf(new File(origin));
     }
 }

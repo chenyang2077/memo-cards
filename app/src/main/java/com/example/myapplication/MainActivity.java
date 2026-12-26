@@ -53,8 +53,10 @@ import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -191,6 +193,19 @@ public class MainActivity extends AppCompatActivity {
     /** 长按计时中 */
     private boolean dragPending = false;
     private Runnable dragRunnable;
+    /** 拖动中的目标顺序与对应格子：手指移到哪一格，别的模块就顺势让位 */
+    private final List<File> dragPreviewOrder = new ArrayList<>();
+    private final List<Rect> dragPreviewCells = new ArrayList<>();
+    /** 被拖这个模块在目标顺序里的位置 */
+    private int dragTargetIndex = -1;
+    /** 这次拖动有没有真的改过位置：没改就什么都不写盘 */
+    private boolean dragPreviewChanged = false;
+    /** 被拖模块当前认定的落点格子，做滞回用 */
+    private int dragAnchorCol = -1;
+    private int dragAnchorRow = -1;
+    /** 拖动开始时它自己那一格：落点全靠这一格加手指位移推算，不读视图坐标 */
+    private int dragStartCol = -1;
+    private int dragStartRow = -1;
     /** 手指按下点与当前位置（原始坐标，跨视图不变形） */
     private float downRawX = 0f;
     private float downRawY = 0f;
@@ -199,6 +214,8 @@ public class MainActivity extends AppCompatActivity {
     /** 拖动开始那一刻的手指位置，位移都以它为基准 */
     private float dragDownRawX = 0f;
     private float dragDownRawY = 0f;
+    /** 拖动过程中列表自己滚了多少像素：滚多少，模块的位移就补多少，指哪停哪 */
+    private int dragScrollY = 0;
     /** 拖动模式：开启时长按拖动排序，关闭时长按弹菜单 */
     private boolean dragMode = false;
     /** 当前目录是否显示文件；默认只在没有子文件夹时显示 */
@@ -265,12 +282,12 @@ public class MainActivity extends AppCompatActivity {
 
                     @Override
                     public int bornBg(File file) {
-                        return prefs.getInt(BORN_BG_PREFIX + keyOf(file), 0);
+                        return prefs.getInt(BORN_BG_PREFIX + displayKeyOf(file), 0);
                     }
 
                     @Override
                     public int bornFg(File file) {
-                        return prefs.getInt(BORN_FG_PREFIX + keyOf(file), 0);
+                        return prefs.getInt(BORN_FG_PREFIX + displayKeyOf(file), 0);
                     }
                 });
         recyclerView.setLayoutManager(new TileLayoutManager(new TileLayoutManager.Slots() {
@@ -311,11 +328,19 @@ public class MainActivity extends AppCompatActivity {
             return true;
         });
         fabToggle = findViewById(R.id.fab_toggle);
-        if (fabToggle != null) fabToggle.setOnClickListener(v -> {
-            if (mode != MODE_BROWSE) return;
-            showFiles = !showFiles;
-            loadBrowse(currentDir, false);
-        });
+        if (fabToggle != null) {
+            fabToggle.setOnClickListener(v -> {
+                if (mode != MODE_BROWSE) return;
+                showFiles = !showFiles;
+                loadBrowse(currentDir, false);
+            });
+            // 长按：在按钮正上方弹「全部显现 / 全部隐藏」
+            fabToggle.setOnLongClickListener(v -> {
+                if (mode != MODE_BROWSE || mirrorMode || currentDir == null) return true;
+                showBulkMarkPopup();
+                return true;
+            });
+        }
         applyFabColor();
 
         // 粘贴入口统一移到 设置 → 粘贴，空白处不再长按粘贴
@@ -350,6 +375,14 @@ public class MainActivity extends AppCompatActivity {
         super.onPause();
         // 退出前再落一次顺序，防止拖动结束事件没走完就切后台
         persistCurrentOrder();
+        saveSessionPosition();
+    }
+
+    /** 把「现在停在哪」写进轨迹库，下次打开照着回到这一页 */
+    private void saveSessionPosition() {
+        if (currentDir == null) return;
+        File card = cardStack.isEmpty() ? null : cardStack.peek();
+        SessionStore.savePosition(this, currentDir, showFiles, mode, card, mirrorMode);
     }
 
     // ================= 目录初始化 =================
@@ -384,10 +417,11 @@ public class MainActivity extends AppCompatActivity {
         initialized = true;
         migrateMirrorSwap();   // 第一次换位置：把原来 中转站/记忆卡 里的东西补进私有目录
         MirrorStore.migrateRename();   // 镜像文件夹改名成 记忆卡镜像
+        TrashStore.migrateIfNeeded(this);   // 回收站从 中转站 搬进 files
         migrateBornColors();
         emptyView.setText(EMPTY_TEXT);
         emptyView.setOnClickListener(null);
-        loadDir(baseDir);
+        restoreLastSession();
         if (pendingCardPath != null) {
             File card = new File(pendingCardPath);
             pendingCardPath = null;
@@ -395,6 +429,46 @@ public class MainActivity extends AppCompatActivity {
                 currentDir = card.getParentFile();
                 enterCard(card);
             }
+        }
+    }
+
+    /**
+     * 打开就回到上次关掉时那一页：最后浏览的文件夹、文件是展开还是收起、
+     * 停在记忆卡就还原记忆卡，停在编辑页就接着把那个文件打开。
+     */
+    private void restoreLastSession() {
+        SessionStore.Snapshot s = SessionStore.restore(this);
+        File start = baseDir;
+        if (s.dirPath != null && !s.dirPath.isEmpty()) {
+            File d = new File(s.dirPath);
+            if (d.isDirectory()) start = d;
+        }
+        File mroot = MirrorStore.root(this);
+        boolean inMirror = s.mirror && start.getAbsolutePath().startsWith(mroot.getAbsolutePath());
+        if (inMirror) {
+            showFilesBeforeMirror = false;
+            mirrorMode = true;
+            showFiles = true;
+            loadDir(start);
+        } else {
+            if (!isInsideBase(start)) start = baseDir;
+            showFiles = s.showFiles;
+            loadDir(start);
+        }
+
+        // 上次停在记忆卡：把那一层还原出来
+        if (s.mode == MODE_CARD && s.cardPath != null && !s.cardPath.isEmpty()) {
+            File card = new File(s.cardPath);
+            if (card.isFile()) {
+                currentDir = card.getParentFile();
+                enterCard(card);
+            }
+            return;
+        }
+        // 上次停在编辑页：接着打开那个文件（从编辑页跳进来的不算）
+        if (pendingCardPath == null && s.editorPath != null && !s.editorPath.isEmpty()) {
+            File ef = new File(s.editorPath);
+            if (ef.isFile()) openFileEditor(ef);
         }
     }
 
@@ -437,6 +511,10 @@ public class MainActivity extends AppCompatActivity {
     private void loadDir(File dir) {
         resetDragMode();   // 进出文件夹都回到正常状态
         loadBrowse(dir, true);
+        // 每次进文件夹都在轨迹库里记一行，顺便当作「上次停在这」
+        if (dir != null) {
+            SessionStore.record(this, SessionStore.KIND_FOLDER, dir.getAbsolutePath(), showFiles ? 1 : 0);
+        }
     }
 
     /** 原地刷新：保持当前文件展开状态 */
@@ -506,20 +584,23 @@ public class MainActivity extends AppCompatActivity {
         folders.sort(cmp);
         files.sort(cmp);
         pinnedFiles.sort(cmp);
-        // 新出现的文件（比如刚在编辑页建出来的）补上当前默认色
-        for (File f : files) {
-            if (!prefs.contains(BORN_BG_PREFIX + keyOf(f))) {
-                rememberBirthColors(f);
+        // 新出现的文件（比如刚在编辑页建出来的）补上当前默认色；
+        // 镜像里浏览时不写记录，免得给镜像路径造出一堆没用的颜色键
+        if (!mirrorMode) {
+            for (File f : files) {
+                if (!prefs.contains(BORN_BG_PREFIX + keyOf(f))) {
+                    rememberBirthColors(f);
+                }
             }
-        }
-        for (File f : pinnedFiles) {
-            if (!prefs.contains(BORN_BG_PREFIX + keyOf(f))) {
-                rememberBirthColors(f);
+            for (File f : pinnedFiles) {
+                if (!prefs.contains(BORN_BG_PREFIX + keyOf(f))) {
+                    rememberBirthColors(f);
+                }
             }
-        }
-        for (File f : folders) {
-            if (!prefs.contains(BORN_BG_PREFIX + keyOf(f))) {
-                rememberBirthColors(f);
+            for (File f : folders) {
+                if (!prefs.contains(BORN_BG_PREFIX + keyOf(f))) {
+                    rememberBirthColors(f);
+                }
             }
         }
         hasHiddenFiles = anyFileInDir && !showFiles;
@@ -699,10 +780,27 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    /**
+     * 镜像里浏览时，把镜像路径换回外面那份的路径。
+     * 颜色、字体、隐藏标记都挂在原路径上，这样镜像里看到的就是软件里设置过的样子。
+     */
+    private File originOf(File f) {
+        if (f == null || !mirrorMode || baseDir == null) return f;
+        String mroot = mirrorRoot().getAbsolutePath();
+        String path = f.getAbsolutePath();
+        if (!path.startsWith(mroot + File.separator)) return f;
+        return new File(baseDir, path.substring(mroot.length() + 1));
+    }
+
+    /** 取样式记录用的键：镜像里按原路径取，外面就按自己 */
+    private String displayKeyOf(File f) {
+        return keyOf(originOf(f));
+    }
+
     /** 1 = 标记隐藏，0 = 标记显现，没有记录 = 跟随默认规则 */
     private int hideMarkOf(File f) {
         if (f == null || prefs == null) return -1;
-        return prefs.getInt(HIDE_PREFIX + keyOf(f), -1);
+        return prefs.getInt(HIDE_PREFIX + displayKeyOf(f), -1);
     }
 
     private boolean isMarkedHidden(File f) {
@@ -716,6 +814,7 @@ public class MainActivity extends AppCompatActivity {
     private void setHideMark(File f, int mark) {
         if (f == null || prefs == null) return;
         prefs.edit().putInt(HIDE_PREFIX + keyOf(f), mark).apply();
+        SessionStore.record(this, SessionStore.KIND_MARK, f.getAbsolutePath(), mark);
     }
 
     private void openFileEditor(File f) {
@@ -726,6 +825,7 @@ public class MainActivity extends AppCompatActivity {
         if (isTextFile(f.getName())) {
             Intent i = new Intent(this, EditorActivity.class);
             i.putExtra(EditorActivity.EXTRA_PATH, f.getAbsolutePath());
+            SessionStore.record(this, SessionStore.KIND_EDITOR, f.getAbsolutePath(), 0);
             startActivity(i);
         } else {
             Toast.makeText(this, "暂不支持编辑该类型文件", Toast.LENGTH_SHORT).show();
@@ -784,20 +884,19 @@ public class MainActivity extends AppCompatActivity {
         List<String> options = new ArrayList<>();
         if (f.isDirectory()) options.add("展开");
         else options.add("打开文件编辑");
-        // 看这个模块现在是什么性质：已经显现的给「标记隐藏」，否则给「标记显现」
-        if (isMarkedVisible(f)) {
-            options.add("标记隐藏");
-        } else {
-            options.add("标记显现");
-        }
-        options.add("选择模板");
-        options.add("模块大小");
-        options.add("重命名");
         options.add("复制");
         options.add("剪切");
         // 只有 中转站/记忆卡 里面的内容才允许删除
         boolean canDelete = isInsideBase(f);
         if (canDelete) options.add("删除");
+        // 靠后的四项固定是 模块大小、选择模板、重命名、标记隐藏/显现
+        options.add("模块大小");
+        options.add("选择模板");
+        options.add("重命名");
+        // 镜像里只是看备份，不给改显现/隐藏标记
+        if (!mirrorMode) {
+            options.add(isMarkedVisible(f) ? "标记隐藏" : "标记显现");
+        }
 
         String[] arr = options.toArray(new String[0]);
         MenuDialog.show(this, FileAdapter.displayName(f), arr, which -> {
@@ -871,7 +970,7 @@ public class MainActivity extends AppCompatActivity {
                 .setMessage(msg)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("删除", (d, w) -> {
-                    if (TrashStore.moveToTrash(this, rootDir, f)) {
+                    if (TrashStore.moveToTrash(this, f)) {
                         mirrorDrop(f);
                         Toast.makeText(this, "已移入回收站", Toast.LENGTH_SHORT).show();
                         if (mode == MODE_CARD) {
@@ -1146,6 +1245,9 @@ public class MainActivity extends AppCompatActivity {
         i.putExtra(StyleTemplateActivity.EXTRA_TYPE,
                 f.isDirectory() ? StyleTemplateActivity.TYPE_FOLDER : StyleTemplateActivity.TYPE_FILE);
         i.putExtra(StyleTemplateActivity.EXTRA_TARGET, f.getAbsolutePath());
+        // 「全部应用」的范围就是这一页
+        File pageDir = f.getParentFile();
+        if (pageDir != null) i.putExtra(StyleTemplateActivity.EXTRA_DIR, pageDir.getAbsolutePath());
         startActivity(i);
     }
 
@@ -1582,6 +1684,7 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         MirrorDiff diff = diffMirror();
+        // 执行时按顶层走：父文件夹已经整个拷过去，子项再拷一遍是白做功
         java.util.List<String> missTop = topMost(diff.missing);
         java.util.List<String> orphTop = topMost(diff.orphan);
         java.util.List<String> chgTop = topMost(diff.changed);
@@ -1590,26 +1693,13 @@ public class MainActivity extends AppCompatActivity {
         if (diff.count() == 0) {
             sb.append("外面和镜像完全一致。\n");
         } else {
-            sb.append("外面有、镜像没有：").append(missTop.size()).append(" 项\n");
-            if (missTop.isEmpty()) sb.append("  无\n");
-            for (int i = 0; i < missTop.size() && i < 60; i++) {
-                sb.append("  ").append(missTop.get(i)).append("\n");
-            }
-            if (missTop.size() > 60) sb.append("  ...\n");
-
-            sb.append("\n镜像有、外面没有：").append(orphTop.size()).append(" 项\n");
-            if (orphTop.isEmpty()) sb.append("  无\n");
-            for (int i = 0; i < orphTop.size() && i < 60; i++) {
-                sb.append("  ").append(orphTop.get(i)).append("\n");
-            }
-            if (orphTop.size() > 60) sb.append("  ...\n");
-
-            sb.append("\n内容不同：").append(chgTop.size()).append(" 项\n");
-            if (chgTop.isEmpty()) sb.append("  无\n");
-            for (int i = 0; i < chgTop.size() && i < 60; i++) {
-                sb.append("  ").append(chgTop.get(i)).append("\n");
-            }
-            if (chgTop.size() > 60) sb.append("  ...\n");
+            // 列出来的是每一项，父文件夹的子文件按层级缩进一并显示，不再被折叠掉
+            sb.append("外面有、镜像没有：").append(diff.missing.size()).append(" 项\n");
+            appendTree(sb, diff.missing);
+            sb.append("\n镜像有、外面没有：").append(diff.orphan.size()).append(" 项\n");
+            appendTree(sb, diff.orphan);
+            sb.append("\n内容不同：").append(diff.changed.size()).append(" 项\n");
+            appendTree(sb, diff.changed);
         }
         sb.append("\n镜像位置：\n").append(mirrorRoot().getAbsolutePath());
         sb.append("\n两个按钮都只增不删：备份只往镜像里补，不删镜像里的东西；")
@@ -1636,9 +1726,39 @@ public class MainActivity extends AppCompatActivity {
                 .show();
     }
 
+    /** 按层级列出每一项：父文件夹在前，里面的子项缩进跟在后面 */
+    private void appendTree(StringBuilder sb, java.util.List<String> paths) {
+        if (paths.isEmpty()) {
+            sb.append("  无\n");
+            return;
+        }
+        java.util.List<String> sorted = new java.util.ArrayList<>(paths);
+        java.util.Collections.sort(sorted);
+        int limit = 400;
+        for (int i = 0; i < sorted.size() && i < limit; i++) {
+            String p = sorted.get(i);
+            boolean dir = p.endsWith("/");
+            String body = dir ? p.substring(0, p.length() - 1) : p;
+            int cut = body.lastIndexOf('/');
+            int depth = 0;
+            for (int k = 0; k < body.length(); k++) {
+                if (body.charAt(k) == '/') depth++;
+            }
+            String shown = cut >= 0 ? body.substring(cut + 1) : body;
+            sb.append("  ");
+            for (int d = 0; d < depth; d++) sb.append("    ");
+            sb.append(depth > 0 ? "└ " : "").append(shown).append(dir ? "/" : "").append("\n");
+        }
+        if (sorted.size() > limit) sb.append("  ...（还有 ").append(sorted.size() - limit).append(" 项）\n");
+    }
+
     private void openStyleTemplates(String type) {
         Intent i = new Intent(this, StyleTemplateActivity.class);
         i.putExtra(StyleTemplateActivity.EXTRA_TYPE, type);
+        // 从设置进来时，正在看的那一页就是「全部应用」的范围；镜像里不给套模板
+        if (currentDir != null && isInsideBase(currentDir)) {
+            i.putExtra(StyleTemplateActivity.EXTRA_DIR, currentDir.getAbsolutePath());
+        }
         startActivity(i);
     }
 
@@ -1811,6 +1931,74 @@ public class MainActivity extends AppCompatActivity {
         applyGridHeight();
     }
 
+    /** 长按左下角书本：贴着按钮上方弹出两个按钮，容器透明，点了就消失 */
+    private void showBulkMarkPopup() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+
+        TextView btnShow = bulkMarkButton("全部显现");
+        TextView btnHide = bulkMarkButton("全部隐藏");
+        LinearLayout.LayoutParams first = new LinearLayout.LayoutParams(dp(118), dp(44));
+        first.bottomMargin = dp(10);
+        box.addView(btnShow, first);
+        box.addView(btnHide, new LinearLayout.LayoutParams(dp(118), dp(44)));
+
+        final android.widget.PopupWindow popup = new android.widget.PopupWindow(box,
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true);
+        popup.setBackgroundDrawable(
+                new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        popup.setOutsideTouchable(true);
+
+        btnShow.setOnClickListener(v -> {
+            popup.dismiss();
+            bulkMarkAll(true);
+        });
+        btnHide.setOnClickListener(v -> {
+            popup.dismiss();
+            bulkMarkAll(false);
+        });
+
+        // 先量出弹窗高度，再把它摆到按钮正上方
+        box.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int[] loc = new int[2];
+        fabToggle.getLocationOnScreen(loc);
+        int x = loc[0];
+        int y = loc[1] - box.getMeasuredHeight() - dp(4);
+        popup.showAtLocation(findViewById(R.id.main), Gravity.NO_GRAVITY, Math.max(0, x), Math.max(0, y));
+    }
+
+    /** 弹窗里的按钮：只有一圈黑边框，底色透明 */
+    private TextView bulkMarkButton(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(16f);
+        tv.setTextColor(0xFF000000);
+        tv.setGravity(Gravity.CENTER);
+        tv.setBackgroundResource(R.drawable.bg_dialog_button);
+        return tv;
+    }
+
+    /** 把当前文件夹里的每一项统一标成显现或隐藏 */
+    private void bulkMarkAll(boolean visible) {
+        if (currentDir == null) return;
+        File[] all = currentDir.listFiles();
+        if (all == null) return;
+        SharedPreferences.Editor e = prefs.edit();
+        int n = 0;
+        for (File f : all) {
+            if (f.getName().startsWith(".")) continue;
+            e.putInt(HIDE_PREFIX + keyOf(f), visible ? 0 : 1);
+            n++;
+        }
+        e.apply();
+        showFiles = visible;   // 全部显现时文件也一起铺出来
+        refreshCurrent();
+        Toast.makeText(this, (visible ? "已全部显现 " : "已全部隐藏 ") + n + " 项",
+                Toast.LENGTH_SHORT).show();
+    }
+
     /** 拖动模式下长按留给排序；记忆卡里本来就不能拖，长按仍弹菜单 */
     private void applyLongPressState() {
         if (adapter == null) return;
@@ -1841,17 +2029,18 @@ public class MainActivity extends AppCompatActivity {
 
     private int colorOf(File f) {
         if (f == null || prefs == null) return 0;
-        return prefs.getInt(COLOR_PREFIX + keyOf(f), 0);
+        return prefs.getInt(COLOR_PREFIX + displayKeyOf(f), 0);
     }
 
     private int textColorOf(File f) {
         if (f == null || prefs == null) return 0;
-        return prefs.getInt(TEXT_COLOR_PREFIX + keyOf(f), 0);
+        return prefs.getInt(TEXT_COLOR_PREFIX + displayKeyOf(f), 0);
     }
 
     /** 手动设过就用手的，没设过就用出生字体，最后才退回新建默认字体 */
     private int nameFontOf(File f) {
-        return nameFontOf(prefs, f);
+        // 镜像里浏览时沿用外面那份的字体记录
+        return nameFontOf(prefs, originOf(f));
     }
 
     /** 跳转链接选择页也要用同一套字体，抽成静态方法共用 */
@@ -1870,6 +2059,7 @@ public class MainActivity extends AppCompatActivity {
     /** 点开一个文件：有联动写法就进记忆卡，一个字都没有才去编辑 */
     private void enterCard(File file) {
         if (file == null || file.isDirectory()) return;
+        SessionStore.record(this, SessionStore.KIND_CARD, file.getAbsolutePath(), 0);
         if (!isTextFile(file.getName())) {
             openFileEditor(file);
             return;
@@ -2109,6 +2299,7 @@ public class MainActivity extends AppCompatActivity {
             // 以此刻手指位置为基准，浮起来的一瞬间不会跳
             dragDownRawX = lastRawX;
             dragDownRawY = lastRawY;
+            beginDragPreview();
             v.animate().cancel();
             v.setAlpha(0.92f);
             v.setScaleX(1.03f);
@@ -2134,49 +2325,546 @@ public class MainActivity extends AppCompatActivity {
 
     private void moveDragged(float rawX, float rawY) {
         if (dragChild == null) return;
+        lastRawX = rawX;
+        lastRawY = rawY;
+        // 手指贴到上下边缘，列表自己接着滚，滚了多少就补多少位移，下面那排空格一直够得着
+        autoScrollY(rawY);
         dragChild.setTranslationX(rawX - dragDownRawX);
-        dragChild.setTranslationY(rawY - dragDownRawY);
+        dragChild.setTranslationY(rawY - dragDownRawY + dragScrollY);
+        // 被拖模块整块的落点：按它自己的宽高分别算，且带滞回，不会在两格之间来回跳
+        int[] cell = dragAnchorCell();
+        if (cell != null) updateDragPreview(cell[0], cell[1]);
     }
 
-    /** 松手：从当前所在位置直接滑到最近那一格，滑到位的同一时刻才真正落位 */
-    private void dropDragged() {
-        final View v = dragChild;
-        final File f = (dragPos >= 0 && dragPos < items.size()) ? items.get(dragPos) : null;
-        dragChild = null;
-        dragPos = -1;
-        dragging = false;
-        if (v == null || f == null) return;
+    /** 手指进入上下边缘带就滚动列表；只有真的滚动了才计入位移补偿 */
+    private void autoScrollY(float rawY) {
+        if (recyclerView == null) return;
+        int[] loc = new int[2];
+        recyclerView.getLocationOnScreen(loc);
+        int localY = (int) (rawY - loc[1]);
+        int h = recyclerView.getHeight();
+        if (h <= 0) return;
+        int edge = dp(CELL_HEIGHT_DP);
+        int step = dp(14);
+        int dy = 0;
+        if (localY > h - edge) dy = step;
+        else if (localY < edge) dy = -step;
+        if (dy == 0) return;
+        int before = recyclerView.computeVerticalScrollOffset();
+        recyclerView.scrollBy(0, dy);
+        int after = recyclerView.computeVerticalScrollOffset();
+        dragScrollY += after - before;
+    }
 
-        int[] cell = cellUnderView(v);
-        if (cell == null) {
-            resetDragVisual(v);
+    /** 落点最多到最后一排空格：这一排填进模块之后，下一次排布会再长出一排 */
+    private int dragRowLimit() {
+        int max = 0;
+        for (int i = 0; i < placedCells.size(); i++) {
+            if (i == dragPos) continue;   // 被拖的这块不算，否则它自己就把上限顶死了，拖不动
+            Rect r = placedCells.get(i);
+            if (r != null) max = Math.max(max, r.bottom);
+        }
+        return max;
+    }
+
+    /**
+     * 被拖模块整块左上角落在哪一格：以它原来那一格为基准，看手指走了几格来推算，
+     * 纯数据推算，不读视图坐标 —— 所以列表滚了多远、上方盖住多少模块，都不会让落点偏移。
+     * 再加滞回：手指没挪出当前锚点七成的范围就不换目标，大模块混排时才不会抖。
+     */
+    private int[] dragAnchorCell() {
+        if (recyclerView == null) return null;
+        if (dragPos < 0 || dragPos >= items.size()) return null;
+        if (dragStartCol < 0 || dragStartRow < 0) return null;
+        int width = recyclerView.getWidth()
+                - recyclerView.getPaddingLeft() - recyclerView.getPaddingRight();
+        if (width <= 0) return null;
+        int colW = Math.max(1, width / COLUMNS);
+        int cellH = Math.max(1, dp(CELL_HEIGHT_DP));
+
+        int[] span = ModuleGrid.span(ModuleGrid.sizeCode(prefs, items.get(dragPos)));
+        int maxCol = Math.max(0, COLUMNS - span[0]);
+        float stick = dragBigModule(span) ? 0.72f : 0.5f;
+
+        float stepsX = (lastRawX - dragDownRawX) / colW;
+        float stepsY = (lastRawY - dragDownRawY + dragScrollY) / cellH;
+
+        int col = dragStartCol + Math.round(stepsX);
+        int row = dragStartRow + Math.round(stepsY);
+
+        if (dragAnchorCol >= 0 && Math.abs(stepsX - (dragAnchorCol - dragStartCol)) < stick) {
+            col = dragAnchorCol;
+        }
+        if (dragAnchorRow >= 0 && Math.abs(stepsY - (dragAnchorRow - dragStartRow)) < stick) {
+            row = dragAnchorRow;
+        }
+
+        col = Math.max(0, Math.min(col, maxCol));
+        row = Math.max(0, Math.min(row, dragRowLimit()));
+        dragAnchorCol = col;
+        dragAnchorRow = row;
+        return new int[]{col, row};
+    }
+
+    /** 占的格子多于一个就算大模块：落点判断和滞回都按整块来 */
+    private boolean dragBigModule(int[] span) {
+        return span == null || span[0] * span[1] > 1;
+    }
+
+    /** 拖起来那一刻：先照原样存一份，一个格子都不重排 */
+    private void beginDragPreview() {
+        dragPreviewChanged = false;
+        dragScrollY = 0;
+        dragTargetIndex = dragPos;
+        dragPreviewOrder.clear();
+        dragPreviewOrder.addAll(items);
+        dragPreviewCells.clear();
+        dragPreviewCells.addAll(placedCells);
+        Rect own = (dragPos >= 0 && dragPos < placedCells.size()) ? placedCells.get(dragPos) : null;
+        dragStartCol = own == null ? -1 : own.left;
+        dragStartRow = own == null ? -1 : own.top;
+        dragAnchorCol = dragStartCol;
+        dragAnchorRow = dragStartRow;
+    }
+
+    /**
+     * 手指移到 (col,row)：
+     * 空格能满足就直接占这一格，别的模块一个都不动；
+     * 压到别的模块就顺移 —— 整页按阅读顺序排成一串，被拖的插到那一项的位置，
+     * 中间那些依次让一格，往上往下同一套算法，空格不参与也不动。
+     */
+    private void updateDragPreview(int col, int row) {
+        if (dragPos < 0 || dragPos >= items.size()) return;
+        File dragged = items.get(dragPos);
+        int[] s = ModuleGrid.span(ModuleGrid.sizeCode(prefs, dragged));
+        int c = Math.max(0, Math.min(col, COLUMNS - s[0]));
+        int r = Math.max(0, row);
+        Rect target = new Rect(c, r, c + s[0], r + s[1]);
+
+        List<Rect> cells = new ArrayList<>(placedCells);
+        cells.set(dragPos, target);
+
+        // 被这块格子压到的所有模块（多格模块按它整块算，占到的每一格都要查）
+        List<Integer> hits = new ArrayList<>();
+        int insertAt = -1;
+        for (int i = 0; i < placedCells.size(); i++) {
+            if (i == dragPos) continue;
+            Rect o = placedCells.get(i);
+            if (o == null) continue;
+            if (target.left < o.right && target.right > o.left
+                    && target.top < o.bottom && target.bottom > o.top) {
+                hits.add(i);
+                // 手指真正压住的那一块当插入点
+                if (insertAt < 0 && col >= o.left && col < o.right && row >= o.top && row < o.bottom) {
+                    insertAt = i;
+                }
+            }
+        }
+        if (hits.isEmpty()) {
+            applyPreview(cells);
             return;
         }
-        final int col = cell[0];
-        final int row = cell[1];
-        int[] px = cellTopLeftPx(col, row);
-        float dx = px[0] - v.getLeft();
-        float dy = px[1] - v.getTop();
+        // 拖的是大模块，或者压到的是大模块：整页按整行分档重排
+        boolean bigHit = false;
+        for (int i : hits) {
+            if (!isSmallModule(i)) {
+                bigHit = true;
+                break;
+            }
+        }
+        if (s[0] * s[1] > 1 || bigHit) {
+            applyPreview(bandReflow(dragPos, target));
+            return;
+        }
+        // 小模块压小模块：只在同样的小模块之间顺移
+        applyPreview(reflow(dragPos, target, hits));
+    }
 
-        v.animate().cancel();
-        v.animate()
-                .translationX(dx).translationY(dy)
-                .setDuration(160)
-                .setInterpolator(new android.view.animation.DecelerateInterpolator())
-                .withEndAction(() -> {
-                    // 动画落到位的同时改数据并重排，视觉上严丝合缝，不会先弹回原位
-                    setPos(f, col, row);
-                    computePlacement();
-                    layoutNow();
-                    v.setTranslationX(0f);
-                    v.setTranslationY(0f);
-                    v.setAlpha(1f);
-                    v.setScaleX(1f);
-                    v.setScaleY(1f);
-                    v.setElevation(0f);
-                    persistCurrentOrder();
-                })
-                .start();
+    /**
+     * 整行重排：整页先按“档”分好 —— 纵向范围连在一起的模块算一档：
+     * 同一行并排的两个小模块是一档一行；一个纵向两个和它旁边的模块也是一档（整块按两行算），
+     * 横向两个一行、四个两行、六个三行。一行里只有一个小模块、旁边空着，也照样算一整行。
+     * 换档判定按“被拖这一档拿掉之后其余各档回填到哪儿”来算，所以往上往下是同一套、都跟手。
+     * 最后从最上面那一行开始一档一档紧挨着排，空缺整行回填。
+     */
+    private List<Rect> bandReflow(int dragPos, Rect target) {
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < placedCells.size(); i++) {
+            if (placedCells.get(i) != null) order.add(i);
+        }
+        order.sort((a, b) -> {
+            Rect ra = placedCells.get(a);
+            Rect rb = placedCells.get(b);
+            if (ra.top != rb.top) return Integer.compare(ra.top, rb.top);
+            return Integer.compare(ra.left, rb.left);
+        });
+
+        // 分档：纵向有重叠的都算同一档（并排的两个小模块、纵向两个和它旁边的模块）
+        List<List<Integer>> blocks = new ArrayList<>();
+        List<Integer> cur = null;
+        int curBottom = -1;
+        int startRow = Integer.MAX_VALUE;
+        for (int i : order) {
+            Rect r = placedCells.get(i);
+            startRow = Math.min(startRow, r.top);
+            if (cur != null && r.top < curBottom) {
+                cur.add(i);
+                curBottom = Math.max(curBottom, r.bottom);
+            } else {
+                cur = new ArrayList<>();
+                cur.add(i);
+                blocks.add(cur);
+                curBottom = r.bottom;
+            }
+        }
+        if (blocks.isEmpty() || startRow == Integer.MAX_VALUE) return null;
+
+        // 被拖的那一档
+        int bD = -1;
+        for (int b = 0; b < blocks.size(); b++) {
+            if (blocks.get(b).contains(dragPos)) {
+                bD = b;
+                break;
+            }
+        }
+        if (bD < 0) return null;
+        List<Integer> moving = blocks.remove(bD);
+
+        // 其余各档回填后落在第几行（虚拟排一遍）
+        int[] projTop = new int[blocks.size()];
+        int[] projH = new int[blocks.size()];
+        int rr = startRow;
+        for (int b = 0; b < blocks.size(); b++) {
+            projTop[b] = rr;
+            projH[b] = Math.max(1, blockHeight(blocks.get(b)));
+            rr += projH[b];
+        }
+
+        // 落点越过哪一档的中线，就插到它前面：往上往下同一套
+        int bT = blocks.size();
+        for (int b = 0; b < blocks.size(); b++) {
+            if (target.top < projTop[b] + projH[b] / 2f) {
+                bT = b;
+                break;
+            }
+        }
+        blocks.add(Math.max(0, Math.min(bT, blocks.size())), moving);
+
+        // 从最上面那一行开始一档一档紧挨着排：空缺整行回填
+        List<Rect> out = new ArrayList<>(placedCells);
+        int row = startRow;
+        for (List<Integer> blk : blocks) {
+            row += placeBlock(blk, row, out);
+        }
+        return validCells(out) ? out : null;
+    }
+
+    /** 把一档里的模块摆到 fromRow 这一行起：各自还站在原来那一列，站不下就换列、再不成就往下错一行 */
+    private int placeBlock(List<Integer> blk, int fromRow, List<Rect> out) {
+        boolean[][] used = new boolean[16][COLUMNS];
+        int height = 1;
+        for (int i : blk) {
+            int[] sp = ModuleGrid.span(ModuleGrid.sizeCode(prefs, items.get(i)));
+            Rect old = placedCells.get(i);
+            int prefer = sp[0] >= COLUMNS ? 0 : Math.max(0, Math.min(old.left, COLUMNS - sp[0]));
+            int rel = -1;
+            int col = 0;
+            for (int r = 0; r + sp[1] <= used.length && rel < 0; r++) {
+                for (int k = 0; k < COLUMNS; k++) {
+                    int cc = k == 0 ? prefer : (prefer == 0 ? COLUMNS - sp[0] : 0);
+                    if (cc + sp[0] > COLUMNS) continue;
+                    if (!fitsCells(used, r, cc, sp[0], sp[1])) continue;
+                    rel = r;
+                    col = cc;
+                    break;
+                }
+            }
+            if (rel < 0) return height;
+            for (int r = rel; r < rel + sp[1]; r++) {
+                for (int c = col; c < col + sp[0]; c++) used[r][c] = true;
+            }
+            out.set(i, new Rect(col, fromRow + rel, col + sp[0], fromRow + rel + sp[1]));
+            height = Math.max(height, rel + sp[1]);
+        }
+        return height;
+    }
+
+    private boolean fitsCells(boolean[][] used, int row, int col, int w, int h) {
+        for (int r = row; r < row + h; r++) {
+            for (int c = col; c < col + w; c++) {
+                if (used[r][c]) return false;
+            }
+        }
+        return true;
+    }
+
+    private int blockHeight(List<Integer> blk) {
+        int h = 0;
+        for (int i : blk) {
+            int[] sp = ModuleGrid.span(ModuleGrid.sizeCode(prefs, items.get(i)));
+            h = Math.max(h, sp[1]);
+        }
+        return Math.max(1, h);
+    }
+
+    private boolean isSmallModule(int i) {
+        int[] sp = ModuleGrid.span(ModuleGrid.sizeCode(prefs, items.get(i)));
+        return sp[0] == 1 && sp[1] == 1;
+    }
+
+    /**
+     * 顺移：整页所有模块一起算，包括已经滚到屏幕上方看不见的那些。
+     * 落点之前的模块按各自占的格子原样占住（它们占了哪些格全部计入），
+     * 被拖的就落在落点上，排在它后面的模块从落点这一行开始依次往下让位，
+     * 所以既不会压到屏幕外的模块，也不会往上填空、跑到页首。
+     */
+    private List<Rect> reflow(int dragPos, Rect target, List<Integer> hits) {
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < placedCells.size(); i++) {
+            if (placedCells.get(i) != null) order.add(i);
+        }
+        order.sort((a, b) -> {
+            Rect ra = placedCells.get(a);
+            Rect rb = placedCells.get(b);
+            if (ra.top != rb.top) return Integer.compare(ra.top, rb.top);
+            return Integer.compare(ra.left, rb.left);
+        });
+
+        int iD = order.indexOf(dragPos);
+        // 被压到的模块里按阅读顺序最靠前的那个，就是被拖模块要插进去的位置
+        int insertIdx = Integer.MAX_VALUE;
+        for (int i : hits) {
+            int k = order.indexOf(i);
+            if (k >= 0) insertIdx = Math.min(insertIdx, k);
+        }
+        if (iD < 0 || insertIdx == Integer.MAX_VALUE) return null;
+
+        List<Integer> seq = new ArrayList<>(order);
+        seq.remove(Integer.valueOf(dragPos));
+        int pos = Math.max(0, Math.min(insertIdx, seq.size()));
+        seq.add(pos, dragPos);
+
+        // 受影响的区段：新旧位置之间 + 所有被压到的模块，段外的模块一格都不动
+        int lo = Math.min(iD, pos);
+        int hi = Math.max(iD, pos);
+        for (int i : hits) {
+            int k = order.indexOf(i);
+            if (k >= 0) {
+                lo = Math.min(lo, k);
+                hi = Math.max(hi, k);
+            }
+        }
+        Set<Integer> group = new HashSet<>(order.subList(lo, hi + 1));
+
+        List<Rect> slots = new ArrayList<>();
+        int top = Integer.MAX_VALUE;
+        for (int i : order.subList(lo, hi + 1)) {
+            Rect r = placedCells.get(i);
+            if (r == null) continue;
+            slots.add(new Rect(r));
+            top = Math.min(top, r.top);
+        }
+        if (slots.isEmpty()) return null;
+        slots.sort((a, b) -> {
+            if (a.top != b.top) return Integer.compare(a.top, b.top);
+            return Integer.compare(a.left, b.left);
+        });
+
+        Set<Integer> used = new HashSet<>();
+        for (int i = 0; i < placedCells.size(); i++) {
+            if (group.contains(i)) continue;
+            markCells(used, placedCells.get(i));
+        }
+
+        // 段内按新顺序各占一档：先挑同样大小的格子，其次挑装得下的，实在没有才往下找空位
+        List<Rect> out = new ArrayList<>(placedCells);
+        boolean[] taken = new boolean[slots.size()];
+        for (int k = 0; k < seq.size(); k++) {
+            int i = seq.get(k);
+            if (!group.contains(i)) continue;
+            Rect old = placedCells.get(i);
+            if (old == null) continue;
+            int w = old.width();
+            int h = old.height();
+            int chosen = -1;
+            for (int t = 0; t < slots.size(); t++) {
+                if (taken[t]) continue;
+                Rect s = slots.get(t);
+                if (s.width() == w && s.height() == h) {
+                    chosen = t;
+                    break;
+                }
+            }
+            if (chosen < 0) {
+                for (int t = 0; t < slots.size(); t++) {
+                    if (taken[t]) continue;
+                    Rect s = slots.get(t);
+                    if (s.width() >= w && s.height() >= h) {
+                        chosen = t;
+                        break;
+                    }
+                }
+            }
+            Rect cell;
+            if (chosen >= 0) {
+                taken[chosen] = true;
+                Rect s = slots.get(chosen);
+                cell = new Rect(s.left, s.top, s.left + w, s.top + h);
+            } else {
+                cell = firstFreeSlot(used, w, h, top);
+                if (cell == null) return null;
+            }
+            markCells(used, cell);
+            out.set(i, cell);
+        }
+        return validCells(out) ? out : null;
+    }
+
+    private void markCells(Set<Integer> used, Rect r) {
+        if (r == null) return;
+        for (int row = r.top; row < r.bottom; row++) {
+            for (int col = r.left; col < r.right; col++) used.add(row * COLUMNS + col);
+        }
+    }
+
+    private Rect firstFreeSlot(Set<Integer> used, int w, int h, int fromRow) {
+        int start = Math.max(0, fromRow);
+        int limit = start + placedCells.size() * 3 + 24;
+        for (int row = start; row <= limit; row++) {
+            for (int col = 0; col + w <= COLUMNS; col++) {
+                boolean free = true;
+                for (int r = row; r < row + h && free; r++) {
+                    for (int c = col; c < col + w; c++) {
+                        if (used.contains(r * COLUMNS + c)) {
+                            free = false;
+                            break;
+                        }
+                    }
+                }
+                if (free) return new Rect(col, row, col + w, row + h);
+            }
+        }
+        return null;
+    }
+
+
+    private void applyPreview(List<Rect> cells) {
+        if (cells == null || !validCells(cells)) return;
+        if (sameCells(cells, dragPreviewCells)) return;
+        dragPreviewChanged = true;
+        dragPreviewOrder.clear();
+        dragPreviewOrder.addAll(items);
+        dragPreviewCells.clear();
+        dragPreviewCells.addAll(cells);
+        animateOthersToPreview();
+    }
+
+    /** 所有格子都在列范围内、互相不压 */
+    private boolean validCells(List<Rect> cells) {
+        for (int i = 0; i < cells.size(); i++) {
+            Rect a = cells.get(i);
+            if (a == null) continue;
+            if (a.left < 0 || a.top < 0 || a.right > COLUMNS || a.bottom <= a.top) return false;
+            for (int j = i + 1; j < cells.size(); j++) {
+                Rect b = cells.get(j);
+                if (b == null) continue;
+                if (a.left < b.right && a.right > b.left
+                        && a.top < b.bottom && a.bottom > b.top) return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean sameCells(List<Rect> a, List<Rect> b) {
+        if (a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) {
+            Rect x = a.get(i);
+            Rect y = b.get(i);
+            if (x == null && y == null) continue;
+            if (x == null || y == null) return false;
+            if (!x.equals(y)) return false;
+        }
+        return true;
+    }
+
+    private boolean sameFiles(List<File> a, List<File> b) {
+        if (a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) {
+            if (!a.get(i).equals(b.get(i))) return false;
+        }
+        return true;
+    }
+
+    /** 除被拖那个之外，所有模块滑到新格子上 */
+    private void animateOthersToPreview() {
+        if (recyclerView == null) return;
+        for (int p = 0; p < items.size(); p++) {
+            if (p == dragPos) continue;
+            RecyclerView.ViewHolder vh = recyclerView.findViewHolderForAdapterPosition(p);
+            if (vh == null) continue;
+            View cv = vh.itemView;
+            Rect from = placedCells.get(p);
+            Rect to = p < dragPreviewCells.size() ? dragPreviewCells.get(p) : null;
+            if (from == null || to == null) continue;
+            int[] a = cellTopLeftPx(from.left, from.top);
+            int[] b = cellTopLeftPx(to.left, to.top);
+            cv.animate().cancel();
+            if (a[0] == b[0] && a[1] == b[1]) {
+                cv.setTranslationX(0f);
+                cv.setTranslationY(0f);
+                continue;
+            }
+            cv.animate().translationX(b[0] - a[0]).translationY(b[1] - a[1])
+                    .setDuration(110).start();
+        }
+    }
+
+    /** 松手：按预览定下的格子一次写死，先排好新位置再清临时位移，中间不跨帧就不会闪 */
+    private void dropDragged() {
+        final View v = dragChild;
+        dragChild = null;
+        boolean ready = dragPreviewChanged
+                && dragTargetIndex >= 0
+                && dragPreviewOrder.size() == items.size()
+                && dragPreviewCells.size() == items.size();
+        dragging = false;
+
+        // 动画先停住，免得和接下来的落位抢同一个 translation
+        if (v != null) v.animate().cancel();
+        if (recyclerView != null) {
+            for (int p = 0; p < items.size(); p++) {
+                RecyclerView.ViewHolder vh = recyclerView.findViewHolderForAdapterPosition(p);
+                if (vh != null) vh.itemView.animate().cancel();
+            }
+        }
+
+        if (ready) {
+            if (!sameFiles(items, dragPreviewOrder)) {
+                items.clear();
+                items.addAll(dragPreviewOrder);
+            }
+            ModuleGrid.commit(prefs, items, dragPreviewCells);
+        }
+        dragPos = -1;
+        dragTargetIndex = -1;
+        dragPreviewChanged = false;
+        dragAnchorCol = -1;
+        dragAnchorRow = -1;
+
+        // 顺序：先把视图排到新位置，再把位移清零，这两步不跨帧，屏幕上就没那一闪
+        computePlacement();
+        layoutNow();
+        if (recyclerView != null) {
+            for (int p = 0; p < items.size(); p++) {
+                RecyclerView.ViewHolder vh = recyclerView.findViewHolderForAdapterPosition(p);
+                if (vh == null) continue;
+                View cv = vh.itemView;
+                cv.setTranslationX(0f);
+                cv.setTranslationY(0f);
+            }
+        }
+        resetDragVisual(v);
+        persistCurrentOrder();
     }
 
     private void resetDragVisual(View v) {
@@ -2184,6 +2872,7 @@ public class MainActivity extends AppCompatActivity {
         v.animate().cancel();
         v.setTranslationX(0f);
         v.setTranslationY(0f);
+        dragScrollY = 0;
         v.setAlpha(1f);
         v.setScaleX(1f);
         v.setScaleY(1f);
@@ -2417,9 +3106,14 @@ public class MainActivity extends AppCompatActivity {
     private void promptInput(String title, String hint, String initial, Consumer<String> onConfirm) {
         EditText et = new EditText(this);
         et.setHint(hint);
-        et.setSingleLine(true);
+        // 和新文件夹对话框一样留 12 行，名字长也能一眼看全
+        et.setSingleLine(false);
+        et.setMinLines(12);
+        et.setMaxLines(12);
+        et.setGravity(Gravity.TOP | Gravity.START);
         InputFont.apply(this, et);   // 跟随设置里的「输入文字风格」
-        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         if (initial != null) {
             et.setText(initial);
             et.setSelection(initial.length());

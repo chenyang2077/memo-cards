@@ -98,7 +98,7 @@ final class ModuleGrid {
         // 只有一个模块、又没手动设过大小：放大成 2×2，落在第 5~8 格
         if (n == 1 && sizeCode(prefs, items.get(0)) == 0) {
             cells.add(new Rect(0, DEFAULT_START_ROW, COLUMNS, DEFAULT_START_ROW + 2));
-            return Math.max(MIN_ROWS, DEFAULT_START_ROW + 2);
+            return Math.max(MIN_ROWS, DEFAULT_START_ROW + 2) + 1;
         }
 
         for (int i = 0; i < n; i++) {
@@ -127,7 +127,45 @@ final class ModuleGrid {
             cells.add(out[i]);
             rows = Math.max(rows, out[i].bottom);
         }
+        // 底下永远多留一排空格：拖到下面还有地方落，落满之后下一次又会长出一排
+        return rows + 1;
+    }
+
+    /**
+     * 按列表顺序一个接一个往下填，空位补掉、顺序不乱，大小各按各的占格。
+     * 拖动排序用它：模块上下互换位置时，后面的整体顺移，不会互相压在一起。
+     */
+    static int pack(SharedPreferences prefs, List<File> items, List<Rect> cells, int startRow) {
+        cells.clear();
+        int n = items.size();
+        if (n == 0) return 0;
+        if (n == 1 && sizeCode(prefs, items.get(0)) == 0) {
+            cells.add(new Rect(0, DEFAULT_START_ROW, COLUMNS, DEFAULT_START_ROW + 2));
+            return Math.max(MIN_ROWS, DEFAULT_START_ROW + 2);
+        }
+        Set<Integer> used = new HashSet<>();
+        int rows = MIN_ROWS;
+        for (int i = 0; i < n; i++) {
+            int[] s = span(sizeCode(prefs, items.get(i)));
+            Rect slot = firstFit(used, s[0], s[1], startRow, startRow + n * 4 + 12);
+            if (slot == null) slot = new Rect(0, startRow, s[0], startRow + s[1]);
+            occupy(used, slot.left, slot.top, s[0], s[1]);
+            cells.add(slot);
+            rows = Math.max(rows, slot.bottom);
+        }
         return rows;
+    }
+
+    /** 把排好的格子写成每个模块的位置记忆，下次打开还是这套摆法 */
+    static void commit(SharedPreferences prefs, List<File> items, List<Rect> cells) {
+        if (prefs == null) return;
+        SharedPreferences.Editor e = prefs.edit();
+        for (int i = 0; i < items.size() && i < cells.size(); i++) {
+            Rect r = cells.get(i);
+            if (r == null) continue;
+            e.putString(MainActivity.POS_PREFIX + key(items.get(i)), r.left + "," + r.top);
+        }
+        e.apply();
     }
 
     /** 从 fromRow 行往下找第一块能放 w×h 的空位 */

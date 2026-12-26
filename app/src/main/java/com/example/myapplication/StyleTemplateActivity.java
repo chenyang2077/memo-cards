@@ -44,6 +44,8 @@ public class StyleTemplateActivity extends AppCompatActivity {
     public static final String EXTRA_TYPE = "extra_type";
     /** 从长按某个模块进来时带上它的路径：应用模板就套到这个模块身上，不改全局默认 */
     public static final String EXTRA_TARGET = "extra_target";
+    /** 进来之前那一页的目录：全部应用就套给这一页里同类的所有模块 */
+    public static final String EXTRA_DIR = "extra_dir";
     public static final String TYPE_FOLDER = "folder";
     public static final String TYPE_FILE = "file";
 
@@ -60,6 +62,8 @@ public class StyleTemplateActivity extends AppCompatActivity {
     private SharedPreferences prefs;
     /** 非空表示从长按模块进来，应用模板只套给这个模块 */
     private File targetModule;
+    /** 进来之前那一页的目录，全部应用按它算 */
+    private File applyDir;
 
     private final List<File> items = new ArrayList<>();
     private FileAdapter adapter;
@@ -88,6 +92,13 @@ public class StyleTemplateActivity extends AppCompatActivity {
         if (targetPath != null && !targetPath.isEmpty()) {
             File t = new File(targetPath);
             if (t.exists()) targetModule = t;
+        }
+        String pageDir = getIntent().getStringExtra(EXTRA_DIR);
+        if (pageDir != null && !pageDir.isEmpty()) {
+            File d = new File(pageDir);
+            if (d.isDirectory()) applyDir = d;
+        } else if (targetModule != null) {
+            applyDir = targetModule.getParentFile();   // 没单独传就按模块所在目录算
         }
         prefs = getSharedPreferences(MainActivity.PREFS_NAME, MODE_PRIVATE);
 
@@ -456,7 +467,7 @@ public class StyleTemplateActivity extends AppCompatActivity {
     }
 
     private void onEntryLongClick(File f) {
-        String[] options = {"模块颜色", "字体颜色", "字体", "重命名", "删除", "应用模板"};
+        String[] options = {"模块颜色", "字体颜色", "字体", "重命名", "删除", "全部应用", "应用模板"};
         MenuDialog.show(this, FileAdapter.displayName(f), options, which -> {
                     if (which == 0) {
                         pickColor("模块颜色", prefs.getInt(MainActivity.COLOR_PREFIX + keyOf(f), 0),
@@ -476,10 +487,68 @@ public class StyleTemplateActivity extends AppCompatActivity {
                         promptRename(f);
                     } else if (which == 4) {
                         confirmDelete(f);
+                    } else if (which == 5) {
+                        confirmApplyAll(f);
                     } else {
                         applyTemplate(f);
                     }
                 });
+    }
+
+    /** 全部应用：先问一句，确定就把进来之前那一页里的同类模块全换成这套配色 */
+    private void confirmApplyAll(File template) {
+        if (applyDir == null || !applyDir.isDirectory()) {
+            Toast.makeText(this, "不知道要套到哪一页，请从那一页进来再试", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String what = isFolder ? "文件夹" : "文件";
+        new AlertDialog.Builder(this)
+                .setTitle("全部应用")
+                .setMessage("是否将当前页面的" + what + "全部应用此模板？\n\n"
+                        + "页面：" + applyDir.getName())
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确定", (d, w) -> applyAll(template))
+                .show();
+    }
+
+    private void applyAll(File template) {
+        int[] style = styleOf(template);
+        File[] kids = applyDir.listFiles();
+        if (kids == null) {
+            Toast.makeText(this, "这一页读不出来", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        SharedPreferences.Editor e = prefs.edit();
+        int n = 0;
+        for (File k : kids) {
+            if (k.getName().startsWith(".")) continue;
+            if (k.isDirectory() != isFolder) continue;   // 文件夹库只套文件夹，文件库只套文件
+            String path = keyOf(k);
+            e.putInt(MainActivity.COLOR_PREFIX + path, style[0]);
+            e.putInt(MainActivity.TEXT_COLOR_PREFIX + path, style[1]);
+            if (style[2] == 0) {
+                e.remove(MainActivity.NAME_FONT_PREFIX + path);
+            } else {
+                e.putInt(MainActivity.NAME_FONT_PREFIX + path, style[2]);
+            }
+            n++;
+        }
+        e.apply();
+        Toast.makeText(this, "已应用 " + n + " 个" + (isFolder ? "文件夹" : "文件"),
+                Toast.LENGTH_SHORT).show();
+        finish();
+    }
+
+    /** 模板这套样式的三个值：底色、字色、字体 */
+    private int[] styleOf(File f) {
+        int bg = prefs.getInt(MainActivity.COLOR_PREFIX + keyOf(f), 0);
+        int fg = prefs.getInt(MainActivity.TEXT_COLOR_PREFIX + keyOf(f), 0);
+        if (bg == 0) bg = prefs.getInt(MainActivity.BORN_BG_PREFIX + keyOf(f), 0);
+        if (fg == 0) fg = prefs.getInt(MainActivity.BORN_FG_PREFIX + keyOf(f), 0);
+        if (bg == 0) bg = isFolder ? MainActivity.DEFAULT_FOLDER_BG : MainActivity.DEFAULT_FILE_BG;
+        if (fg == 0) fg = isFolder ? MainActivity.DEFAULT_FOLDER_FG : MainActivity.DEFAULT_FILE_FG;
+        int font = NameFont.clamp(prefs.getInt(MainActivity.NAME_FONT_PREFIX + keyOf(f), 0));
+        return new int[]{bg, fg, font};
     }
 
     private void pickColor(String title, int current, java.util.function.IntConsumer onPick) {

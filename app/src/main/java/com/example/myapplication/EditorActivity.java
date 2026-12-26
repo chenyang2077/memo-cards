@@ -223,6 +223,8 @@ public class EditorActivity extends AppCompatActivity {
             return;
         }
         save(false);
+        // 转到记忆卡页就不是「停在编辑页」了，下次打开不该再回到这里
+        SessionStore.setEditor(this, "");
         Intent i = new Intent(this, MainActivity.class);
         i.putExtra(MainActivity.EXTRA_CARD_FILE, file.getAbsolutePath());
         startActivity(i);
@@ -432,14 +434,12 @@ public class EditorActivity extends AppCompatActivity {
         });
     }
 
+    /** 没填文件名就用正文：只截到第一个换行，句号、英文句点这些符号原样保留 */
     private String nameFromText(String text) {
         String s = text.trim();
-        int cut = s.length();
-        for (String stop : new String[]{"\n", "。", ".", "!", "?", "！", "？"}) {
-            int i = s.indexOf(stop);
-            if (i >= 0 && i < cut) cut = i;
-        }
-        return s.substring(0, cut).trim();
+        int cut = s.indexOf('\n');
+        if (cut < 0) cut = s.indexOf('\r');
+        return (cut < 0 ? s : s.substring(0, cut)).trim();
     }
 
     private String sanitizeName(String name) {
@@ -536,5 +536,17 @@ public class EditorActivity extends AppCompatActivity {
     protected void onPause() {
         super.onPause();
         save(false);
+        // 记下此刻停在这个文件：被系统杀掉、下次开软件能接着打开
+        if (file != null) SessionStore.setEditor(this, file.getAbsolutePath());
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        // 正常退出编辑页就把这条记录清掉，别再自动打开
+        if (isFinishing() && file != null) {
+            SessionStore.setEditor(this, "");
+            SessionStore.record(this, SessionStore.KIND_EDITOR_EXIT, file.getAbsolutePath(), 0);
+        }
     }
 }
