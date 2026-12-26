@@ -2360,10 +2360,13 @@ public class MainActivity extends AppCompatActivity {
     private int dragRowLimit() {
         int max = 0;
         for (int i = 0; i < placedCells.size(); i++) {
-            if (i == dragPos) continue;   // 被拖的这块不算，否则它自己就把上限顶死了，拖不动
             Rect r = placedCells.get(i);
-            if (r != null) max = Math.max(max, r.bottom);
+            if (r == null) continue;
+            max = Math.max(max, r.bottom);
         }
+        // 被拖的要是正好是最下面那一块，也得留出至少一行的余地，能继续往下拖一格
+        Rect own = (dragPos >= 0 && dragPos < placedCells.size()) ? placedCells.get(dragPos) : null;
+        if (own != null) max = Math.max(max, own.top + 1);
         return max;
     }
 
@@ -2444,6 +2447,13 @@ public class MainActivity extends AppCompatActivity {
         List<Rect> cells = new ArrayList<>(placedCells);
         cells.set(dragPos, target);
 
+        // 纵向两个横向换位：只换这一列这两行里的模块，别的区域一格不碰
+        List<Rect> swapped = swapVerticalTwo(dragPos, target);
+        if (swapped != null) {
+            applyPreview(swapped);
+            return;
+        }
+
         // 被这块格子压到的所有模块（多格模块按它整块算，占到的每一格都要查）
         List<Integer> hits = new ArrayList<>();
         int insertAt = -1;
@@ -2478,6 +2488,90 @@ public class MainActivity extends AppCompatActivity {
         }
         // 小模块压小模块：只在同样的小模块之间顺移
         applyPreview(reflow(dragPos, target, hits));
+    }
+
+    /**
+     * 纵向两个往左／往右挪一格时用的局部换位：只处理“自己这两行 + 隔壁那一列”里的模块，
+     * 对面是另一个纵向两个，或者上下各一个小模块，就把它们挪到自己原来那一列，其余区域一概不动。
+     * 对面是横向的模块（塞不进一列）或者纵向挪得超过一格，就返回 null，交给整行重排。
+     */
+    private List<Rect> swapVerticalTwo(int dragPos, Rect target) {
+        Rect own = placedCells.get(dragPos);
+        if (own == null) return null;
+        int[] sp = ModuleGrid.span(ModuleGrid.sizeCode(prefs, items.get(dragPos)));
+        boolean selfVertical = sp[0] == 1 && sp[1] == 2;
+        boolean selfSmall = sp[0] == 1 && sp[1] == 1;
+        if (!selfVertical && !selfSmall) return null;
+        if (target.left == own.left) return null;
+        if (Math.abs(target.top - own.top) > 1) return null;
+
+        int oldCol = own.left;
+        int newCol = oldCol == 0 ? 1 : 0;
+        List<Rect> out = new ArrayList<>(placedCells);
+
+        if (selfSmall) {
+            // 小模块横着压住隔壁的纵向两个：两块换列，行不动
+            int vert = -1;
+            for (int i = 0; i < placedCells.size(); i++) {
+                if (i == dragPos) continue;
+                Rect r = placedCells.get(i);
+                if (r == null) continue;
+                if (r.left != newCol) continue;
+                int[] os = ModuleGrid.span(ModuleGrid.sizeCode(prefs, items.get(i)));
+                if (os[0] != 1 || os[1] != 2) continue;
+                if (target.top < r.top - 1 || target.top > r.top + 1) continue;
+                vert = i;
+                break;
+            }
+            if (vert < 0) return null;
+            Rect v = placedCells.get(vert);
+            out.set(dragPos, new Rect(newCol, own.top, newCol + 1, own.top + 1));
+            out.set(vert, new Rect(oldCol, v.top, oldCol + 1, v.top + 2));
+            // 纵向模块原来旁边的小模块被占了位，让它挪到对面同一行
+            for (int i = 0; i < placedCells.size(); i++) {
+                if (i == dragPos || i == vert) continue;
+                Rect r = placedCells.get(i);
+                if (r == null) continue;
+                Rect nv = out.get(vert);
+                boolean conflict = r.left < nv.right && r.right > nv.left
+                        && r.top < nv.bottom && r.bottom > nv.top;
+                if (!conflict) continue;
+                int[] os = ModuleGrid.span(ModuleGrid.sizeCode(prefs, items.get(i)));
+                if (os[0] != 1) return null;
+                Rect cand = new Rect(newCol, r.top, newCol + 1, r.top + os[1]);
+                if (!cellFree(out, cand, i, dragPos, vert)) return null;
+                out.set(i, cand);
+            }
+            return validCells(out) ? out : null;
+        }
+
+        int top = own.top;
+        out.set(dragPos, new Rect(newCol, top, newCol + 1, top + 2));
+        for (int i = 0; i < placedCells.size(); i++) {
+            if (i == dragPos) continue;
+            Rect r = placedCells.get(i);
+            if (r == null) continue;
+            boolean inZone = r.left < newCol + 1 && r.right > newCol
+                    && r.top < top + 2 && r.bottom > top;
+            if (!inZone) continue;
+            int[] os = ModuleGrid.span(ModuleGrid.sizeCode(prefs, items.get(i)));
+            if (os[0] != 1) return null;    // 横向模块塞不进一列
+            int row = Math.max(top, Math.min(r.top, top + 2 - os[1]));
+            out.set(i, new Rect(oldCol, row, oldCol + 1, row + os[1]));
+        }
+        return validCells(out) ? out : null;
+    }
+
+    /** 这块格子放下去会不会压到别人（self 和 1、2 是本次刚改过的，跳过） */
+    private boolean cellFree(List<Rect> cells, Rect cand, int self, int skipA, int skipB) {
+        for (int i = 0; i < cells.size(); i++) {
+            if (i == self || i == skipA || i == skipB) continue;
+            Rect o = cells.get(i);
+            if (o == null) continue;
+            if (cand.left < o.right && cand.right > o.left
+                    && cand.top < o.bottom && cand.bottom > o.top) return false;
+        }
+        return true;
     }
 
     /**
