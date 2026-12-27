@@ -57,6 +57,11 @@ public class FileAdapter extends RecyclerView.Adapter<FileAdapter.VH> {
         int fontOf(File file);
     }
 
+    /** 名称后面要不要补个标记：记忆卡里用来区分「跳转显示」与「跳转打开」 */
+    public interface LabelProvider {
+        String labelOf(File file);
+    }
+
     /** 各类默认色，取不到时用内置值 */
     public interface DefaultsProvider {
         int folderBg();
@@ -80,6 +85,8 @@ public class FileAdapter extends RecyclerView.Adapter<FileAdapter.VH> {
     private final TextColorProvider textColorProvider;
     private final DefaultsProvider defaultsProvider;
     private FontProvider fontProvider;
+    /** 名称后面的标记，不设就没有 */
+    private LabelProvider labelProvider;
     /** 关闭后长按不再弹菜单，把长按让给拖动排序 */
     private boolean longPressEnabled = true;
     /** 只有一个模块时放大成 2×2 大小；0 表示按网格铺满 */
@@ -149,7 +156,10 @@ public class FileAdapter extends RecyclerView.Adapter<FileAdapter.VH> {
         if (fg == 0) fg = contrastText(bg);
         holder.name.setTextColor(fg);
 
-        String name = displayName(f);
+        String text = displayName(f);
+        String label = labelProvider == null ? null : labelProvider.labelOf(f);
+        if (label != null && !label.isEmpty()) text = text + " " + label;
+        final String name = text;
         holder.name.setText(name);
         holder.name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         // 字体在这里定，fitText 只算字号、不再碰 typeface，否则会把这里的设置冲掉
@@ -223,6 +233,12 @@ public class FileAdapter extends RecyclerView.Adapter<FileAdapter.VH> {
     /** 字体按模块各记各的，换 provider 后整表重画 */
     public void setFontProvider(FontProvider provider) {
         this.fontProvider = provider;
+        notifyDataSetChanged();
+    }
+
+    /** 名称后面的标记（记忆卡里标跳转显示 / 跳转打开），null 表示不标 */
+    public void setLabelProvider(LabelProvider provider) {
+        this.labelProvider = provider;
         notifyDataSetChanged();
     }
 

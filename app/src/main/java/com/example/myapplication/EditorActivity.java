@@ -49,12 +49,15 @@ public class EditorActivity extends AppCompatActivity {
     private String savedText = "";
     private String originalName = "";
 
+    /** 这次挑目标是写普通关联还是写快捷方式（末端带 {jump}） */
+    private boolean jumpPick;
+
     private final ActivityResultLauncher<Intent> linkPicker = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
             result -> {
                 if (result.getResultCode() == RESULT_OK && result.getData() != null) {
                     String selected = result.getData().getStringExtra(LinkPickerActivity.EXTRA_SELECTED);
-                    if (selected != null) insertLink(new File(selected));
+                    if (selected != null) insertLink(new File(selected), jumpPick);
                 }
             });
 
@@ -83,8 +86,8 @@ public class EditorActivity extends AppCompatActivity {
         applyEditorColors();
         setupTapBelowToEnd();
 
-        findViewById(R.id.btn_link).setOnClickListener(v -> pickLinkTarget());
-        findViewById(R.id.btn_cards).setOnClickListener(v -> openCards());
+        findViewById(R.id.btn_link).setOnClickListener(v -> pickLinkTarget(false));
+        findViewById(R.id.btn_jump).setOnClickListener(v -> pickLinkTarget(true));
 
         String path = getIntent().getStringExtra(EXTRA_PATH);
         String dirPath = getIntent().getStringExtra(EXTRA_DIR);
@@ -170,19 +173,25 @@ public class EditorActivity extends AppCompatActivity {
 
     // ================= 关联 / 记忆卡 =================
 
-    private void pickLinkTarget() {
+    private void pickLinkTarget(boolean jump) {
         // 新建时哪怕还没填名字也能去挑关联：不落盘，选择器里也就不会出现这个半成品
         if (file != null) save(false);
         File startDir = file != null ? file.getParentFile() : dir;
         if (startDir == null) return;
+        jumpPick = jump;
 
         Intent i = new Intent(this, LinkPickerActivity.class);
         i.putExtra(LinkPickerActivity.EXTRA_START_DIR, startDir.getAbsolutePath());
+        // 两个按钮的选择页要能分清：这个标「跳转显示」，那个标「跳转打开」
+        i.putExtra(LinkPickerActivity.EXTRA_LABEL, jump ? "跳转打开" : "跳转显示");
         linkPicker.launch(i);
     }
 
-    /** 在光标处写入 [文件名](以 记忆卡 为根目录的路径)；新建还没保存也照样插进去 */
-    private void insertLink(File target) {
+    /**
+     * 在光标处写入 [文件名](以 记忆卡 为根目录的路径)，快捷方式再多一个 {jump} 后缀；
+     * 新建还没保存也照样插进去
+     */
+    private void insertLink(File target, boolean jump) {
         if (contentView == null || target == null) return;
 
         File base = baseDir();
@@ -198,7 +207,7 @@ public class EditorActivity extends AppCompatActivity {
         }
 
         String rel = RenameHelper.encodePath(pathFromBase(base, target));
-        String snippet = "[" + label + "](" + rel + ")";
+        String snippet = "[" + label + "](" + rel + ")" + (jump ? "{jump}" : "");
 
         int start = Math.max(contentView.getSelectionStart(), 0);
         int end = Math.max(contentView.getSelectionEnd(), 0);
@@ -212,22 +221,7 @@ public class EditorActivity extends AppCompatActivity {
         contentView.requestFocus();
         // 新建的还没落盘就先留在编辑页，等名字或正文自己触发保存
         if (file != null) save(false);
-        Toast.makeText(this, "已插入关联：" + label, Toast.LENGTH_SHORT).show();
-    }
-
-    /** 进记忆卡模式看这个文件关联了哪些文件 */
-    private void openCards() {
-        ensureFile();
-        if (file == null) {
-            Toast.makeText(this, "先填个文件名，再进记忆卡", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        save(false);
-        // 转到记忆卡页就不是「停在编辑页」了，下次打开不该再回到这里
-        SessionStore.setEditor(this, "");
-        Intent i = new Intent(this, MainActivity.class);
-        i.putExtra(MainActivity.EXTRA_CARD_FILE, file.getAbsolutePath());
-        startActivity(i);
+        Toast.makeText(this, (jump ? "已插入跳转打开：" : "已插入跳转显示：") + label, Toast.LENGTH_SHORT).show();
     }
 
     // ================= 保存 =================
@@ -313,11 +307,6 @@ public class EditorActivity extends AppCompatActivity {
             return true;
         }
         return false;
-    }
-
-    /** 需要文件实体时（关联、跳转）先把当前内容落盘 */
-    private void ensureFile() {
-        if (file == null) save(false);
     }
 
     /**

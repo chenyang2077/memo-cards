@@ -30,6 +30,9 @@ public final class LinkResolver {
     private static final Pattern MD_LINK =
             Pattern.compile("\\[[^\\]]*\\]\\(((?:[^()\\n]|\\([^()\\n]*\\))+)\\)");
     private static final Pattern WIKI_LINK = Pattern.compile("\\[\\[([^\\]|#]+)");
+    /** 快捷方式写法：[文字](路径){jump}，点了这个文件等同于点了目标那一项 */
+    private static final Pattern JUMP_LINK =
+            Pattern.compile("\\[[^\\]]*\\]\\(((?:[^()\\n]|\\([^()\\n]*\\))+)\\)\\{jump\\}");
 
     private LinkResolver() {
     }
@@ -81,6 +84,83 @@ public final class LinkResolver {
             if (seen.add(key)) result.add(target);
         }
         return result;
+    }
+
+    /**
+     * 快捷方式：[文字](路径){jump} 按出现在正文里的顺序，取第一个能对上的目标。
+     * 前一条失效就往后面继续找，全失效返回 null，由调用方退回编辑。
+     */
+    public static File firstJumpTarget(File source, File rootDir) {
+        if (source == null || !source.isFile()) return null;
+
+        String text = readText(source);
+        if (text == null || text.isEmpty()) return null;
+
+        LinkedHashSet<String> raws = new LinkedHashSet<>();
+        collectRaws(JUMP_LINK, text, raws);
+        if (raws.isEmpty()) return null;
+
+        Map<String, File> index = null;
+        for (String raw : raws) {
+            // 同目录相对路径 → 记忆卡根目录路径 → 名称索引兜底，和普通关联同一套找法
+            File byParent = new File(source.getParentFile(), raw);
+            if (byParent.exists() && isInside(byParent, rootDir)) return byParent;
+
+            if (rootDir != null) {
+                File byRoot = new File(rootDir, raw);
+                if (byRoot.exists() && isInside(byRoot, rootDir)) return byRoot;
+            }
+
+            if (index == null) index = buildIndex(rootDir);
+            File hit = index.get(fileNameOf(raw).toLowerCase(Locale.getDefault()));
+            if (hit != null && hit.exists() && isInside(hit, rootDir)) return hit;
+        }
+        return null;
+    }
+
+    /**
+     * 正文里带 {jump} 的那几条链接分别指向谁，返回目标的规范路径集合；
+     * 记忆卡里据此在模块名称后面标「跳转打开」，其余关联标「跳转显示」。
+     */
+    public static Set<String> jumpTargetPaths(File source, File rootDir) {
+        Set<String> out = new HashSet<>();
+        if (source == null || !source.isFile()) return out;
+        String text = readText(source);
+        if (text == null || text.isEmpty()) return out;
+
+        LinkedHashSet<String> raws = new LinkedHashSet<>();
+        collectRaws(JUMP_LINK, text, raws);
+        if (raws.isEmpty()) return out;
+
+        Map<String, File> index = null;
+        for (String raw : raws) {
+            File byParent = new File(source.getParentFile(), raw);
+            if (byParent.exists() && isInside(byParent, rootDir)) {
+                out.add(pathOf(byParent));
+                continue;
+            }
+            if (rootDir != null) {
+                File byRoot = new File(rootDir, raw);
+                if (byRoot.exists() && isInside(byRoot, rootDir)) {
+                    out.add(pathOf(byRoot));
+                    continue;
+                }
+            }
+            if (index == null) index = buildIndex(rootDir);
+            File hit = index.get(fileNameOf(raw).toLowerCase(Locale.getDefault()));
+            if (hit != null && hit.exists() && isInside(hit, rootDir)) out.add(pathOf(hit));
+        }
+        return out;
+    }
+
+    /** 文本里有没有快捷方式写法（{jump}），不管目标还在不在 */
+    public static boolean hasJumpLinks(File source) {
+        if (source == null || !source.isFile()) return false;
+        String text = readText(source);
+        if (text == null || text.isEmpty()) return false;
+        LinkedHashSet<String> raws = new LinkedHashSet<>();
+        collectRaws(JUMP_LINK, text, raws);
+        return !raws.isEmpty();
     }
 
     /** 文本里有没有关联写法（不管目标还在不在），用来决定要不要进记忆卡 */

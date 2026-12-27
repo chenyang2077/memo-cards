@@ -51,16 +51,16 @@
             android:scaleType="fitCenter"
             android:src="@drawable/ic_link" />
 
-        <!-- 记忆卡跳转 -->
+        <!-- 快捷方式：点这个文件等于点目标 -->
         <ImageButton
-            android:id="@+id/btn_cards"
+            android:id="@+id/btn_jump"
             android:layout_width="44dp"
             android:layout_height="44dp"
             android:background="?attr/selectableItemBackgroundBorderless"
-            android:contentDescription="记忆卡"
+            android:contentDescription="快捷方式"
             android:padding="10dp"
             android:scaleType="fitCenter"
-            android:src="@drawable/ic_pages" />
+            android:src="@drawable/ic_jump" />
 
         </LinearLayout>
 

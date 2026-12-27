@@ -41,6 +41,8 @@ public class LinkPickerActivity extends AppCompatActivity {
 
     public static final String EXTRA_START_DIR = "extra_start_dir";
     public static final String EXTRA_SELECTED = "extra_selected";
+    /** 挑的是哪种链接：跳转显示（普通关联）还是跳转打开（{jump} 快捷方式） */
+    public static final String EXTRA_LABEL = "extra_label";
 
     private static final String ROOT_NAME = "中转站";
     private static final String BASE_NAME = "记忆卡";
@@ -55,6 +57,8 @@ public class LinkPickerActivity extends AppCompatActivity {
     /** 搜索结果态：显示的 items 是搜索命中，不是某个目录 */
     private boolean searching = false;
     private File searchBaseDir;
+    /** 标题下面标一行：跳转显示 / 跳转打开 */
+    private String pickLabel;
 
     private final List<File> items = new ArrayList<>();
     /** 与 items 一一对应：每个模块占的格子，和主界面用同一套算法 */
@@ -81,6 +85,7 @@ public class LinkPickerActivity extends AppCompatActivity {
 
         toolbar = findViewById(R.id.toolbar_picker);
         setSupportActionBar(toolbar);
+        pickLabel = getIntent().getStringExtra(EXTRA_LABEL);
         RecyclerView rv = findViewById(R.id.rv_picker);
         recyclerView = rv;
         emptyView = findViewById(R.id.tv_picker_empty);
@@ -346,7 +351,7 @@ public class LinkPickerActivity extends AppCompatActivity {
 
         if (getSupportActionBar() != null) {
             getSupportActionBar().setTitle(relativeTitle(dir));
-            getSupportActionBar().setSubtitle(null);
+            getSupportActionBar().setSubtitle(pickLabel);
             // 左上角固定是房子图标
             getSupportActionBar().setDisplayHomeAsUpEnabled(true);
             getSupportActionBar().setHomeAsUpIndicator(R.drawable.ic_home);

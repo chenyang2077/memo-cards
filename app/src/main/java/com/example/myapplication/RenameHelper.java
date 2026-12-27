@@ -69,8 +69,20 @@ public final class RenameHelper {
     }
 
     // ================= 名字查重 =================
+    // 全域查重，但文件与文件夹分成两个名字池：文件名只跟文件比，文件夹名只跟文件夹比。
 
     public static Set<String> collectBaseNames(File baseDir, File ignore) {
+        Set<String> dirs = collectBaseNames(baseDir, ignore, true);
+        Set<String> files = collectBaseNames(baseDir, ignore, false);
+        dirs.addAll(files);
+        return dirs;
+    }
+
+    /**
+     * 只收一种类型的名字：folders=true 只收文件夹，false 只收文件。
+     * 文件按去掉后缀的主体名比，文件夹就是原名。
+     */
+    public static Set<String> collectBaseNames(File baseDir, File ignore, boolean folders) {
         Set<String> taken = new HashSet<>();
         if (baseDir == null) return taken;
         String ignorePath = ignore == null ? null : pathOf(ignore);
@@ -95,7 +107,9 @@ public final class RenameHelper {
                 if (f == null || f.getName().startsWith(".")) continue;
                 String p = pathOf(f);
                 if (ignorePath != null && p.equals(ignorePath)) continue;
-                taken.add(baseName(f).toLowerCase(Locale.getDefault()));
+                if (f.isDirectory() == folders) {
+                    taken.add(baseName(f).toLowerCase(Locale.getDefault()));
+                }
                 if (f.isDirectory()) {
                     stack.push(f);
                     depths.push(depth + 1);
@@ -105,18 +119,29 @@ public final class RenameHelper {
         return taken;
     }
 
-    public static String uniqueName(File baseDir, String desiredBase, String ext, File ignore) {
+    /** 在一个名字池里取不重的名字：重名就加 1、2、3… */
+    public static String uniqueIn(Set<String> taken, String desiredBase) {
         String base = desiredBase == null ? "" : desiredBase.trim();
         if (base.isEmpty()) base = "未命名";
-        Set<String> taken = collectBaseNames(baseDir, ignore);
         String candidate = base;
-        int n = 2;
+        int n = 1;
         while (taken.contains(candidate.toLowerCase(Locale.getDefault()))) {
-            candidate = base + "(" + n + ")";
+            candidate = base + n;
             n++;
             if (n > 9999) break;
         }
-        return candidate + (ext == null ? "" : ext);
+        return candidate;
+    }
+
+    public static String uniqueName(File baseDir, String desiredBase, String ext, File ignore) {
+        boolean folder = ext == null || ext.isEmpty();
+        return uniqueName(baseDir, desiredBase, ext, ignore, folder);
+    }
+
+    public static String uniqueName(File baseDir, String desiredBase, String ext, File ignore,
+                                    boolean folder) {
+        Set<String> taken = collectBaseNames(baseDir, ignore, folder);
+        return uniqueIn(taken, desiredBase) + (ext == null ? "" : ext);
     }
 
     // ================= 关联同步 =================

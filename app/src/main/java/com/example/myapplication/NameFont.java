@@ -14,7 +14,7 @@ import android.graphics.Typeface;
 final class NameFont {
 
     static final String[] LABELS = {
-            "默认", "加粗", "黑体", "黑体加粗", "宋体", "宋体加粗",
+            "系统默认", "加粗", "黑体", "黑体加粗", "宋体", "宋体加粗",
             "等宽", "等宽加粗", "手写", "手写加粗",
     };
 

@@ -70,7 +70,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String BASE_NAME = "记忆卡";
 
     static final String PREFS_NAME = "diary_order";
-    private static final String ORDER_PREFIX = "order:";
+    static final String ORDER_PREFIX = "order:";
     /** 书本展开（全部显现）时的顺序，单独一套 */
     public static final String ORDER_ALL_PREFIX = "orderall:";
     /** 记忆卡跳转模式的顺序，单独一套 */
@@ -158,6 +158,9 @@ public class MainActivity extends AppCompatActivity {
     private boolean mirrorMode = false;
     /** 进镜像前是否在展开状态，退出时还原 */
     private boolean showFilesBeforeMirror = false;
+
+    /** 从搜索结果点文件进编辑后，回来要落到的文件夹 */
+    private File backToDirAfterEdit;
 
     private final List<File> items = new ArrayList<>();
     /** 与 items 一一对应：每个模块占的格子（left/right 是列，top/bottom 是行） */
@@ -360,6 +363,15 @@ public class MainActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         if (initialized) {
+            // 从搜索结果点进编辑页回来：落到那个文件所在的文件夹，不回搜索结果
+            if (backToDirAfterEdit != null) {
+                File back = backToDirAfterEdit;
+                backToDirAfterEdit = null;
+                cardListMode = false;
+                mode = MODE_BROWSE;
+                loadDir(back);
+                return;
+            }
             if (mode == MODE_CARD) {
                 showCards();
             } else {
@@ -419,6 +431,7 @@ public class MainActivity extends AppCompatActivity {
         MirrorStore.migrateRename();   // 镜像文件夹改名成 记忆卡镜像
         TrashStore.migrateIfNeeded(this);   // 回收站从 中转站 搬进 files
         migrateBornColors();
+        StyleBackup.seedFactoryDefaults(this);   // 第一次运行照内置那份铺默认风格
         emptyView.setText(EMPTY_TEXT);
         emptyView.setOnClickListener(null);
         restoreLastSession();
@@ -534,6 +547,7 @@ public class MainActivity extends AppCompatActivity {
         if (dir == null || rootDir == null) return;
         resetDragMode();   // 页面切换就退出拖动模式
         cardListMode = false;   // 回到普通浏览列表
+        if (adapter != null) adapter.setLabelProvider(null);   // 浏览态名称后面不标标记
         if (mode == MODE_CARD) mode = MODE_BROWSE;
         if (!isInsideRoot(dir)) dir = rootDir;
         currentDir = dir;
@@ -840,34 +854,77 @@ public class MainActivity extends AppCompatActivity {
     // ================= 单击 / 长按 =================
 
     private void onEntryClick(File f) {
+        if (f == null) return;
         // 手抖连点两下时，第二下别把已经跳过去的页面又改成编辑页
         long now = System.currentTimeMillis();
         String clickKey = keyOf(f);
         if (clickKey.equals(lastClickPath) && now - lastClickAt < 400) return;
-        lastClickPath = clickKey;
+
+        // 快捷方式 [文字](路径){jump}：点它等于点目标那一项，目标本身也是快捷方式就继续往下走。
+        // 这里是一根循环跟到底，不进点击回调里递归，避免链子绕住把界面卡死。
+        // 搜索结果里不比这一套：点文件就是进编辑，也不跟链。
+        if (mode == MODE_SEARCH && !f.isDirectory()) {
+            lastClickPath = keyOf(f);
+            lastClickAt = now;
+            if (!isTextFile(f.getName())) {
+                Toast.makeText(this, "暂不支持编辑该类型文件", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            // 回来时落到这个文件所在的文件夹，而不是搜索结果
+            backToDirAfterEdit = f.getParentFile();
+            openFileEditor(f);
+            return;
+        }
+        File target = followJumps(f);
+        lastClickPath = keyOf(target);
         lastClickAt = now;
 
-        if (f.isDirectory()) {
+        // 走完还停在带 {jump} 的文件上：说明目标全失效或绕成环，按约定直接进编辑
+        if (!target.isDirectory() && LinkResolver.hasJumpLinks(target)) {
+            openFileEditor(target);
+            return;
+        }
+
+        if (target.isDirectory()) {
             if (cardListMode || mode == MODE_SEARCH) {
                 // 记忆卡 / 搜索结果里点文件夹：退出当前模式，直接进这个文件夹浏览
-                exitCardTo(f);
+                exitCardTo(target);
             } else {
-                loadDir(f);
+                loadDir(target);
             }
             return;
         }
         // 记忆卡里点卡片：还有关联就继续往里钻，实在没有了才去编辑
         if (cardListMode) {
-            List<File> links = LinkResolver.resolve(f, baseDir);
-            if (!links.isEmpty() || LinkResolver.hasLinks(f)) {
-                cardStack.push(f);
+            List<File> links = LinkResolver.resolve(target, baseDir);
+            if (!links.isEmpty() || LinkResolver.hasLinks(target)) {
+                cardStack.push(target);
                 showCards();
             } else {
-                openFileEditor(f);
+                openFileEditor(target);
             }
         } else {
-            enterCard(f);
+            enterCard(target);
         }
+    }
+
+    /**
+     * 顺着 {jump} 走到头：碰到不是快捷方式的文件、文件夹、成环、或走满 16 步就停，
+     * 返回最终该当成被点击的那一项。
+     */
+    private File followJumps(File start) {
+        if (start == null || start.isDirectory()) return start;
+        File cur = start;
+        Set<String> seen = new HashSet<>();
+        seen.add(keyOf(cur));
+        for (int i = 0; i < 16; i++) {
+            File next = LinkResolver.firstJumpTarget(cur, baseDir);
+            if (next == null) return cur;
+            if (next.isDirectory()) return next;
+            if (!seen.add(keyOf(next))) return next;   // 成环：停在重复出现的那一项
+            cur = next;
+        }
+        return cur;
     }
 
     /** 退出记忆卡模式并进入指定目录 */
@@ -882,6 +939,9 @@ public class MainActivity extends AppCompatActivity {
 
     private void onEntryLongClick(File f) {
         List<String> options = new ArrayList<>();
+        // 备份文件：名字里带这两个字段的，长按多一项「导入」
+        final String backupKind = backupKindOf(f);
+        if (!backupKind.isEmpty()) options.add("导入风格数据");
         if (f.isDirectory()) options.add("展开");
         else options.add("打开文件编辑");
         options.add("复制");
@@ -889,6 +949,8 @@ public class MainActivity extends AppCompatActivity {
         // 只有 中转站/记忆卡 里面的内容才允许删除
         boolean canDelete = isInsideBase(f);
         if (canDelete) options.add("删除");
+        // 文件夹：删除下面再给一项，把这个文件夹里的模块风格备份下来
+        if (f.isDirectory() && canDelete) options.add("备份模块风格");
         // 靠后的四项固定是 模块大小、选择模板、重命名、标记隐藏/显现
         options.add("模块大小");
         options.add("选择模板");
@@ -901,7 +963,10 @@ public class MainActivity extends AppCompatActivity {
         String[] arr = options.toArray(new String[0]);
         MenuDialog.show(this, FileAdapter.displayName(f), arr, which -> {
             String pick = arr[which];
-            if ("展开".equals(pick)) {
+            if ("导入风格数据".equals(pick)) {
+                if ("module".equals(backupKind)) importModuleStyle(f);
+                else importSoftwareStyle(f);
+            } else if ("展开".equals(pick)) {
                 loadDir(f);
             } else if ("标记隐藏".equals(pick)) {
                 // 先按当前显示顺序记一遍，隐藏项的位置不丢，再刷新
@@ -918,6 +983,8 @@ public class MainActivity extends AppCompatActivity {
                 persistCurrentOrder();
             } else if ("打开文件编辑".equals(pick)) {
                 openFileEditor(f);
+            } else if ("备份模块风格".equals(pick)) {
+                exportModuleStyle(f);
             } else if ("删除".equals(pick)) {
                 confirmDelete(f);
             } else if ("重命名".equals(pick)) {
@@ -1164,7 +1231,7 @@ public class MainActivity extends AppCompatActivity {
                 clipFile = null;
             }
         } else {
-            ok = copyRecursive(clipFile, dest);
+            ok = copyTreeDedup(clipFile, dest);
             if (ok) copyColorKeys(clipFile, dest);
         }
         if (ok) markVisible(this, dest);   // 粘贴进来的也直接是显现
@@ -1183,12 +1250,11 @@ public class MainActivity extends AppCompatActivity {
         return dir;
     }
 
-    /** 目标目录里有同名时自动加 副本 后缀 */
+    /** 目标目录里的落地名：全域查重，文件与文件夹分开，重名就加 1、2、3 */
     private File uniqueDest(File dir, String name) {
-        File dest = new File(dir, name);
+        boolean isDir = clipFile != null && clipFile.isDirectory();
         String base = name;
         String ext = "";
-        boolean isDir = clipFile != null && clipFile.isDirectory();
         if (!isDir) {
             int dot = name.lastIndexOf('.');
             if (dot > 0) {
@@ -1196,16 +1262,44 @@ public class MainActivity extends AppCompatActivity {
                 ext = name.substring(dot);
             }
         }
-        String full = RenameHelper.uniqueName(scopeRoot(dir), base, ext, null);
-        File target = new File(dir, full);
-        if (!target.exists()) return target;
-        int n = 1;
-        while (dest.exists()) {
-            String suffix = n == 1 ? " 副本" : " 副本" + n;
-            dest = new File(dir, base + suffix + ext);
-            n++;
+        String full = RenameHelper.uniqueName(scopeRoot(dir), base, ext, null, isDir);
+        return new File(dir, full);
+    }
+
+    /**
+     * 复制整棵树：每一层都查一次重名 —— 文件夹只和文件夹比，文件只和文件比，
+     * 重名加 1、2、3；复制进来的子树内部自己重名也一样编号。
+     */
+    private boolean copyTreeDedup(File src, File dst) {
+        File scope = scopeRoot(currentDir != null ? currentDir : dst.getParentFile());
+        Set<String> dirPool = RenameHelper.collectBaseNames(scope, null, true);
+        Set<String> filePool = RenameHelper.collectBaseNames(scope, null, false);
+        return copyTreeDedup(src, dst, dirPool, filePool);
+    }
+
+    private boolean copyTreeDedup(File src, File dst, Set<String> dirPool, Set<String> filePool) {
+        if (!src.isDirectory()) {
+            // 落地名由上一层算好，这里只写内容
+            return copyRecursive(src, dst);
         }
-        return dest;
+        if (!dst.exists() && !dst.mkdirs()) return false;
+        dirPool.add(RenameHelper.baseName(dst).toLowerCase(java.util.Locale.getDefault()));
+        File[] kids = src.listFiles();
+        if (kids == null) return true;
+        for (File k : kids) {
+            boolean folder = k.isDirectory();
+            String ext = folder ? "" : RenameHelper.extensionOf(k);
+            String newBase = RenameHelper.uniqueIn(folder ? dirPool : filePool,
+                    RenameHelper.baseName(k));
+            (folder ? dirPool : filePool).add(newBase.toLowerCase(java.util.Locale.getDefault()));
+            File child = new File(dst, newBase + ext);
+            if (folder) {
+                if (!copyTreeDedup(k, child, dirPool, filePool)) return false;
+            } else if (!copyRecursive(k, child)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private boolean copyRecursive(File src, File dst) {
@@ -1309,7 +1403,7 @@ public class MainActivity extends AppCompatActivity {
         final boolean dirty = diff.count() > 0;
         final String[] items = {
                 "粘贴",
-                "颜色设置",
+                "软件风格设置",
                 "文件夹风格",
                 "文件风格",
                 "回收站",
@@ -1342,7 +1436,7 @@ public class MainActivity extends AppCompatActivity {
                                     showPasteMenu();
                                 }
                             } else if (which == 1) {
-                                showDefaultColorsDialog();
+                                showStyleSettingsDialog();
                             } else if (which == 2) {
                                 openStyleTemplates(StyleTemplateActivity.TYPE_FOLDER);
                             } else if (which == 3) {
@@ -1762,16 +1856,18 @@ public class MainActivity extends AppCompatActivity {
         startActivity(i);
     }
 
-    /** 颜色设置：改一处，新建的模块与编辑页跟着变 */
-    private void showDefaultColorsDialog() {
+    /** 软件风格设置：原来那几处颜色，外加数据导出 / 导入 */
+    private void showStyleSettingsDialog() {
         String[] items = {
                 "背景颜色",
                 "编辑页背景颜色",
                 "编辑页文字底板颜色",
-                "编辑页字体颜色"
+                "文字颜色",
+                "导出数据",
+                "导入数据"
         };
         new AlertDialog.Builder(this)
-                .setTitle("颜色设置（仅对新建生效）")
+                .setTitle("软件风格设置（颜色仅对新建生效）")
                 .setItems(items, (d, which) -> {
                     switch (which) {
                         case 0:
@@ -1788,10 +1884,122 @@ public class MainActivity extends AppCompatActivity {
                             showPaletteDialog("编辑页文字底板颜色", true, prefs.getInt(EDITOR_PANEL_KEY, 0), value ->
                                     putOrRemove(EDITOR_PANEL_KEY, value));
                             break;
-                        default:
-                            showPaletteDialog("编辑页字体颜色", true, prefs.getInt(EDITOR_TEXT_KEY, 0), value ->
+                        case 3:
+                            showPaletteDialog("文字颜色", true, prefs.getInt(EDITOR_TEXT_KEY, 0), value ->
                                     putOrRemove(EDITOR_TEXT_KEY, value));
                             break;
+                        case 4:
+                            exportStyleData();
+                            break;
+                        default:
+                            importStyleData();
+                            break;
+                    }
+                })
+                .show();
+    }
+
+    /** 导出：写进 记忆卡 根目录那份 md，色号与模板只增不减，写完自动备份到镜像 */
+    private void exportStyleData() {
+        try {
+            File f = StyleBackup.export(this);
+            boolean mirrored = StyleBackup.mirrored(this, f);
+            Toast.makeText(this, "已导出到 " + f.getName()
+                    + (mirrored ? "，镜像里也留了一份"
+                    : "，只存在本地（镜像没写进去，镜像目录可能已经不在了）"), Toast.LENGTH_LONG).show();
+            refreshCurrent();
+        } catch (Throwable t) {
+            CrashGuard.log(t, "导出软件风格");
+            Toast.makeText(this, "导出失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** 名字里带这两个字段的备份文件：长按可以导入 */
+    private String backupKindOf(File f) {
+        if (f == null || !f.isFile()) return "";
+        String n = f.getName();
+        if (n.contains(StyleBackup.MODULE_STEM)) return "module";
+        if (n.contains("软件风格备份")) return "style";
+        return "";
+    }
+
+    /** 备份这个文件夹里各模块的风格、大小、位置，文件写在它自己里面；已有就先问覆盖还是中止 */
+    private void exportModuleStyle(File dir) {
+        if (StyleBackup.hasModuleBackup(dir)) {
+            File old = StyleBackup.moduleFile(dir);
+            new AlertDialog.Builder(this)
+                    .setTitle("已经有备份")
+                    .setMessage("这个文件夹里已经有 " + old.getName() + "。\n\n"
+                            + "覆盖：用现在的风格重写这份备份\n中止：什么都不动")
+                    .setNegativeButton("中止", null)
+                    .setPositiveButton("覆盖", (d, w) -> writeModuleBackup(dir, true))
+                    .show();
+            return;
+        }
+        writeModuleBackup(dir, false);
+    }
+
+    private void writeModuleBackup(File dir, boolean overwrite) {
+        File out = StyleBackup.moduleFile(dir);
+        try {
+            boolean mirrored = StyleBackup.exportFolder(this, dir);
+            String head = overwrite ? "已覆盖 " : "已生成新备份 ";
+            String tail = mirrored ? "，镜像里也留了一份"
+                    : "，只存在本地（镜像没写进去，镜像目录可能已经不在了）";
+            Toast.makeText(this, head + out.getName() + tail, Toast.LENGTH_LONG).show();
+            refreshCurrent();
+        } catch (Throwable t) {
+            CrashGuard.log(t, "备份模块风格");
+            Toast.makeText(this, "备份失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** 把文件夹里的 模块风格备份 套回这一层，不找别的路径 */
+    private void importModuleStyle(File backup) {
+        File dir = backup.getParentFile();
+        try {
+            String msg = StyleBackup.importFolder(this, backup, dir);
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+            refreshCurrent();
+        } catch (Throwable t) {
+            CrashGuard.log(t, "导入模块风格");
+            Toast.makeText(this, "导入失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** 长按 软件风格备份 直接导入 */
+    private void importSoftwareStyle(File backup) {
+        try {
+            String msg = StyleBackup.importFrom(this, backup);
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+            applyBackgroundColor();
+            refreshCurrent();
+        } catch (Throwable t) {
+            CrashGuard.log(t, "导入软件风格");
+            Toast.makeText(this, "导入失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** 导入：颜色设置与默认模板直接覆盖，色号与模板只加不减 */
+    private void importStyleData() {
+        File f = StyleBackup.backupFile(this);
+        if (!f.isFile()) {
+            Toast.makeText(this, "根目录没有 " + StyleBackup.FILE_NAME, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("导入数据")
+                .setMessage("颜色设置和默认模板会直接覆盖当前的值；\n色号与两套风格模板只增不减，现有的不会被删掉。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("导入", (d, w) -> {
+                    try {
+                        String msg = StyleBackup.importFrom(this);
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                        applyBackgroundColor();
+                        refreshCurrent();
+                    } catch (Throwable t) {
+                        CrashGuard.log(t, "导入软件风格");
+                        Toast.makeText(this, "导入失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
                     }
                 })
                 .show();
@@ -2119,6 +2327,9 @@ public class MainActivity extends AppCompatActivity {
         }
         // 记忆卡里的链接增删了，顺序表跟着写一次
         saveCardOrder();
+        // 名称后面标上这一条是哪种链接：带 {jump} 的标「跳转打开」，普通关联标「跳转显示」
+        final Set<String> jumpTargets = LinkResolver.jumpTargetPaths(source, baseDir);
+        adapter.setLabelProvider(f -> jumpTargets.contains(keyOf(f)) ? "跳转打开" : "跳转显示");
         computePlacement();
         adapter.notifyDataSetChanged();
         applyGridHeight();
@@ -2519,7 +2730,8 @@ public class MainActivity extends AppCompatActivity {
                 if (r.left != newCol) continue;
                 int[] os = ModuleGrid.span(ModuleGrid.sizeCode(prefs, items.get(i)));
                 if (os[0] != 1 || os[1] != 2) continue;
-                if (target.top < r.top - 1 || target.top > r.top + 1) continue;
+                // 只在这块真的压住它时才换位；落在它正上方那格空格里就只是填空格，谁都不动
+                if (target.top >= r.bottom || target.bottom <= r.top) continue;
                 vert = i;
                 break;
             }
